@@ -45,21 +45,23 @@ def test_smoke_runs_the_whole_workflow(tmp_path):
     work = runs / "_workflow"
     assert (work / "models" / "ranking.csv").exists() and (work / "tune" / "choice.csv").exists()
     results = pd.read_csv(work / "datasets" / "results.csv")
-    assert len(results) == 4  # best setup x 2 training datasets x 2 test datasets
+    assert len(results) == 8  # (best setup + its sibling) x 2 training datasets x 2 test datasets
+    assert sorted(results["setup"].str.split("_").str[0].unique()) == ["gan", "unet"]
     assert set(results["train_on"]) == {"mock", "mock-faber"} and set(results["test_on"]) == {"mock:test", "mock-faber:test"}
     assert results["flux_scatter_overall"].notna().all() and results["flux_scatter_sparse"].notna().all()
     crowded = results.set_index("test_on")["flux_scatter_crowded"]  # mock-faber has no crowded images
     assert crowded.loc["mock:test"].notna().all() and crowded.loc["mock-faber:test"].isna().all()
     assert "mock-faber" in table and "flux_scatter_crowded" in table
-    assert len(list(work.glob("*/done/*/*.json"))) == 2 + 2 + 2
+    assert len(list(work.glob("*/done/*/*.json"))) == 2 + 2 + 4
     report = work / "report"
     index = (report / "index.txt").read_text()
     for name in ("ranking.png", "tuning.png", "results_flux_scatter.png", "results_completeness_gain.png",
                  "tables/results_by_group.csv"):
         assert (report / name).exists() and name in index, name
-    assert len(list((report / "models").glob("*/*/best.keras"))) == 2  # one final model per training dataset
+    assert len(list((report / "models").glob("*/*/best.keras"))) == 4  # 2 setups per training dataset
     final = json.loads((work / "final" / "final.json").read_text())
     assert final["train_on"] == "mock" and final["selected_on"] == "mock:val" and final["run"].startswith("mock/")
+    assert final["candidates"] == 2  # the tuned setup and its sibling
     assert (runs / final["run"] / "eval" / "mock_val" / "summary.json").exists(), "chosen on the validation split"
     assert (report / "tables" / "final.json").exists() and final["run"] in index
     denoised = sorted(p.name for p in (tmp_path / "denoised").iterdir())

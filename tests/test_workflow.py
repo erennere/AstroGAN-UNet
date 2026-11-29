@@ -80,7 +80,8 @@ def test_tuning_choice_picks_the_rate_with_the_lowest_validation_loss(tmp_path):
     assert choice["epochs"].tolist() == [36, 36]  # ceil(30 * 1.2), within [min_epochs, max_epochs]
 
     stage2 = stage_runs(cfg, "datasets")[0]
-    assert len(stage2) == 2 * 3
+    assert len(stage2) == (2 + 2) * 3  # the two tuned setups (U-Nets) and their GAN siblings, on 3 datasets
+    assert sorted(r.cfg.model.type for r in stage2) == ["gan"] * 6 + ["unet"] * 6
     assert {r.cfg.dataset.name for r in stage2} == {"all", "faber", "momcheva"}
     assert all(r.cfg.train.epochs == 36 and r.cfg.train.learning_rate == 0.0002 for r in stage2)
     assert all(r.cfg.train.lr_drops == [0.75] and r.cfg.train.patience is None for r in stage2)
@@ -104,12 +105,14 @@ def test_epoch_budget_respects_min_and_max(tmp_path):
 
 def test_setups_may_not_change_dataset_settings(tmp_path):
     with pytest.raises(ConfigError, match="changes the settings of dataset 'all'"):
-        stage_runs(_study(tmp_path, "workflow.models.grid={dataset.min_valid_fraction: [0.5, 0.9]}"), "models")
+        stage_runs(_study(tmp_path, "workflow.models.grid={dataset.min_valid_fraction: [0.5, 0.9]}",
+                          "workflow.datasets.siblings=[]"), "models")
 
 
 def test_setups_that_are_the_same_run_are_rejected(tmp_path):
     with pytest.raises(ConfigError, match="are the same run"):
-        stage_runs(_study(tmp_path, "workflow.models.grid={train.loader_workers: [1, 2]}"), "models")
+        stage_runs(_study(tmp_path, "workflow.models.grid={train.loader_workers: [1, 2]}",
+                          "workflow.datasets.siblings=[]"), "models")
 
 
 def test_plan_follows_a_new_ranking(tmp_path):
@@ -236,3 +239,59 @@ def test_full_study_fetches_again_after_a_pilot(tmp_path):
     assert fetch_marker(same) == fetch_marker(full)
     other = load_config(ROOT / "configs" / "default.yaml", paths + ["datasets.faber.pi_names=[FABER, LOTZ]"])
     assert fetch_marker(other) != fetch_marker(full)
+
+
+def test_a_failed_guard_keeps_the_table_and_says_how_far_off_the_runs_are(tmp_path):
+    """Nothing passes the guard: Snakemake deletes ranking.csv of the failed job, so the table (with the
+    completeness and purity the guard compared) is kept as ranking_failed.csv and the error says how
+    far the runs are from passing. Once a run passes, ranking.csv is written and the old file goes."""
+    from astrounets.evaluate.run import eval_dir
+    from astrounets.workflow import rank_models
+
+    cfg = load_config(SMOKE, [f"paths.data={tmp_path / 'data'}", f"paths.runs={tmp_path / 'runs'}", "ranking.guard=true"])
+    runs = stage_runs(cfg, "models")[0]
+
+    def write(completeness_rec):
+        for run, c in zip(runs, completeness_rec):
+            write_json(marker_path(cfg, "models", run.key), {"train": {"status": "finished"}})
+            groups = {g: {"completeness_rec": c, "completeness_noisy": 0.60, "purity_rec": 0.95, "purity_noisy": 0.90}
+                      for g in ("overall", "sparse", "crowded")}
+            ranking = {**{f"{m}_{g}": 0.1 for m in ("flux_scatter", "flux_bias", "ssim", "radius_error", "ellipticity_error")
+                          for g in groups},
+                       **{f"guard_ok_{g}": c >= 0.60 for g in groups}, **{f"n_samples_{g}": 10 for g in groups}}
+            write_json(eval_dir(run.cfg.run_dir, *run.targets[0]) / "summary.json", {"groups": groups, "ranking": ranking})
+
+    write([0.55, 0.58])
+    with pytest.raises(RuntimeError) as err:
+        rank_models(cfg)
+    failed = ranking_path(cfg).with_name("ranking_failed.csv")
+    table = pd.read_csv(failed)
+    assert {"completeness_rec_sparse", "completeness_noisy_sparse", "purity_rec_crowded"} <= set(table.columns)
+    assert "sparse: completeness >= noisy in 0/2 runs (median rec - noisy -0.035, best -0.020), purity >= noisy " \
+           "in 2/2" in str(err.value)
+    assert not ranking_path(cfg).exists()
+    write([0.55, 0.61])
+    assert rank_models(cfg) == ranking_path(cfg) and not failed.exists()
+
+
+def test_siblings_take_the_tuning_of_their_setup_and_are_not_doubled(tmp_path):
+    """Stage 2 trains each tuned setup and its sibling (other model type) with the tuned rate and epochs; a
+    sibling that was tuned itself keeps its own tuning; siblings: [] trains the tuned setups only."""
+    cfg = _study(tmp_path)
+    runs = stage_runs(cfg, "models")[0]
+    pick = lambda t, a, s, l: next(r for r in runs if (r.cfg.model.type, r.cfg.model.attention, r.cfg.scaling.mode,
+                                                       r.cfg.train.loss) == (t, a, s, l))
+    chosen = [pick("unet", True, "z_scale", "mae"), pick("gan", True, "z_scale", "mae"), pick("unet", True, "z_scale", "simae")]
+    choice_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"stage1_rank": i + 1, "setup": json.dumps(r.setup, sort_keys=True), "learning_rate": rate,
+                   "best_epoch": 10, "epochs": epochs, "still_improving": False, "val_loss_by_rate": "{}"}
+                  for i, (r, rate, epochs) in enumerate(zip(chosen, (0.0001, 0.0005, 0.0002), (30, 40, 50)))]
+                 ).to_csv(choice_path(cfg), index=False)
+    stage2 = [r for r in stage_runs(cfg, "datasets")[0] if r.cfg.dataset.name == "all"]
+    got = {(r.cfg.model.type, r.cfg.train.loss): (r.cfg.train.learning_rate, r.cfg.train.epochs) for r in stage2}
+    assert got == {("unet", "mae"): (0.0001, 30), ("gan", "mae"): (0.0005, 40),  # both tuned: own tuning each
+                   ("unet", "simae"): (0.0002, 50), ("gan", "simae"): (0.0002, 50)}  # sibling: its setup's tuning
+    only = _study(tmp_path, "workflow.datasets.siblings=[]")
+    assert len(stage_runs(only, "datasets")[0]) == 3 * 3
+    with pytest.raises(ConfigError, match="siblings"):
+        _study(tmp_path, "workflow.datasets.siblings=[model.depth]")

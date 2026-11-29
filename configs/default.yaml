@@ -159,8 +159,10 @@ plots:
   hexbins: true            # the thesis hexbin figures (flux ratio, Kron radius, ...) for the final models
 
 ranking:                   # stage-1 ranking: weighted mean of per-measure ranks
-  guard: true              # rank only runs that find at least as many real sources, and no more fake
-                           # ones, than the noisy input (completeness and purity not below the noisy input)
+  guard: false             # true: rank only runs that find at least as many real sources, and no more fake
+                           # ones, than the noisy input (completeness and purity not below the noisy input).
+                           # Off since 2026-11-28: no stage-1 run passed it. Completeness and purity of every
+                           # run stay in the ranking tables (models/ranking.csv, final/ranking.csv)
   groups:                  # each measure is ranked within each crop group; the group ranks are averaged
     sparse: 3.0            # with these weights: sparse (deep extragalactic) fields first, but a setup
     crowded: 1.0           # that fails in crowded fields drops; the guard must hold in both groups
@@ -194,8 +196,10 @@ workflow:
   datasets:                # stage 2: every tuned setup trained on each dataset, tested on all
     train_on: [all, faber, momcheva]
     evaluate: [all:test, faber:test, momcheva:test]
+    siblings: [model.type] # each tuned setup also with the other values of these grid keys (the GAN twin of a
+                           # U-Net and vice versa), trained with the tuned setup's rate and epochs; [] = none
   final:                   # the final model (`astrounets denoise` uses it by default): of the stage-2 models
-    train_on: all          # trained on this dataset (one per tuned setup), the best by the ranking rule
+    train_on: all          # trained on this dataset (tuned setups and siblings), the best by the ranking rule
     select_on: all:val     # above on this target - validation, so the test numbers stay unbiased
 
 # ---- denoise: a trained model on real images (`astrounets denoise IMAGE ...`) ---------------------

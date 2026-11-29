@@ -223,6 +223,7 @@ class TuneStage:
 class DatasetsStage:
     train_on: list[str]
     evaluate: list[str]
+    siblings: list[str]
 
 
 @dataclass(frozen=True)
@@ -658,6 +659,8 @@ def _validate_workflow(cfg: Config, need) -> None:
     need(bool(w.datasets.train_on) and all(n in cfg.datasets for n in w.datasets.train_on),
          f"workflow.datasets.train_on: every name must be defined under datasets ({sorted(cfg.datasets)})")
     need(bool(w.datasets.evaluate), "workflow.datasets.evaluate needs at least one target")
+    need(all(k in w.models.grid for k in w.datasets.siblings),
+         f"workflow.datasets.siblings: every key must be a key of workflow.models.grid ({sorted(w.models.grid)})")
     need(w.final.train_on in w.datasets.train_on,
          f"workflow.final.train_on: '{w.final.train_on}' must be one of workflow.datasets.train_on {w.datasets.train_on}")
     dataset, sep, split = w.final.select_on.partition(":")

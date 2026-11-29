@@ -53,6 +53,7 @@ rule job:
 checkpoint ranking:
     input: lambda w: plan.markers("models")
     output: wf.ranking_path(cfg).as_posix()
+    retries: 0  # summaries fail the same way every time (profile retries are for jobs)
     run: wf.call("select", "-c", CONFIG, "models")
 
 
@@ -64,6 +65,7 @@ def tune_markers(wildcards):
 checkpoint choice:
     input: tune_markers
     output: wf.choice_path(cfg).as_posix()
+    retries: 0
     run: wf.call("select", "-c", CONFIG, "tune")
 
 
@@ -75,6 +77,7 @@ def datasets_markers(wildcards):
 rule results:
     input: datasets_markers
     output: wf.results_path(cfg).as_posix()
+    retries: 0
     run: wf.call("select", "-c", CONFIG, "datasets")
 
 

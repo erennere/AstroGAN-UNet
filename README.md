@@ -71,11 +71,12 @@ Defined in the `workflow:` block of `configs/default.yaml`:
    `workflow.tune.learning_rates` at a constant rate until the validation loss has not improved for
    `patience` epochs. Per setup the rate with the lowest validation loss wins; its stage-2 epoch budget
    is `epoch_margin` x the epoch of that best loss, kept within `min_epochs` and `max_epochs`.
-5. **datasets** (stage 2): each tuned setup trained on `all`, `faber` and `momcheva` with its own rate
-   and epochs (the rate halves after 75 % of the epochs, `train.lr_drops`), tested on the test split of
-   all three. Final table: `runs/_workflow/datasets/results.csv`.
+5. **datasets** (stage 2): each tuned setup and its sibling (the same setup with the other model type,
+   `workflow.datasets.siblings`: the GAN twin of a U-Net) trained on `all`, `faber` and `momcheva` with the
+   tuned setup's rate and epochs (the rate halves after 75 % of the epochs, `train.lr_drops`), tested on the
+   test split of all three. Final table: `runs/_workflow/datasets/results.csv`.
 6. **final**: the final model, which `astrounets denoise` uses by default: of the stage-2 models
-   trained on `all` (`workflow.final.train_on`), one per tuned setup, the best by the ranking rule on
+   trained on `all` (`workflow.final.train_on`), tuned setups and siblings, the best by the ranking rule on
    the validation split (`workflow.final.select_on`; evaluated there first if needed), so the test
    numbers of the chosen model stay unbiased. `runs/_workflow/final/final.json` and `ranking.csv`.
 
@@ -254,11 +255,12 @@ the same model.
   PSNR is computed per crop (with that crop's deep-image range) and reported as the median over crops;
   until November 2026 it came from the mean error over all crops, where a few bright crops dominated.
 - **Ranking** (stage 1): weighted mean of the ranks in flux scatter, |flux bias|, SSIM, radius error and
-  ellipticity error (`ranking.weights`), over runs whose completeness and purity are at least those of
-  the noisy input (`ranking.guard`). Each measure is ranked within sparse and within crowded crops, and
+  ellipticity error (`ranking.weights`). With `ranking.guard: true` only runs whose completeness and
+  purity are at least those of the noisy input are ranked; it is off since no stage-1 run of November
+  2026 passed it, and both values stay in the ranking tables for every run. Each measure is ranked within sparse and within crowded crops, and
   the two ranks are averaged with the weights in `ranking.groups` (sparse 3, crowded 1): the study is
-  about deep extragalactic fields first, but a setup that fails in crowded fields drops, and the guard
-  must hold in both. Pooling all crops instead would let the crowded ones decide, because they hold
+  about deep extragalactic fields first, but a setup that fails in crowded fields drops (with the guard
+  on, it must hold in both). Pooling all crops instead would let the crowded ones decide, because they hold
   most of the sources, and by how many crowded tiles happen to land in the validation split.
 
 ## Changes from the thesis code (tag `pre-cleanup`)

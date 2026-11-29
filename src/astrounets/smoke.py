@@ -1,7 +1,8 @@
 """`astrounets smoke`: the whole workflow (configs/smoke.yaml) on a synthetic sky, in the foreground.
 
 fetch (mock) -> datasets mock and mock-faber -> stage 1 (U-Net and GAN) -> ranking -> tuning
-(two learning rates) -> stage 2 on both datasets, tested on both -> results.csv -> final model
+(two learning rates) -> stage 2 (best setup and its GAN/U-Net sibling) on both datasets, tested on
+both -> results.csv -> final model
 -> report; then `astrounets denoise` with the final model on one synthetic image (smoke/denoised)
 """
 from __future__ import annotations

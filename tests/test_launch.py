@@ -141,11 +141,11 @@ def test_slurm_profile_runs_the_whole_workflow(tmp_path, monkeypatch):
 
     jobs = [json.loads(p.read_text()) for p in sorted(state.glob("*.json"))]
     gpu = [j for j in jobs if j["partition"] == "gpu-single"]
-    assert len(gpu) == 7 and all(j["gres"] == "gpu:A40:1" for j in gpu)  # 2 models + 2 tune + 2 datasets runs + final
+    assert len(gpu) == 9 and all(j["gres"] == "gpu:A40:1" for j in gpu)  # 2 models + 2 tune + 4 datasets runs + final
     assert len([j for j in jobs if j["partition"] == "cpu-single"]) == 2  # the two datasets
     assert all(j["state"] == "COMPLETED" for j in jobs)
     results = pd.read_csv(workflow_dir(cfg) / "datasets" / "results.csv")
-    assert len(results) == 4 and results["flux_scatter_overall"].notna().all()
+    assert len(results) == 8 and results["flux_scatter_overall"].notna().all()
     logs = list((workflow_dir(cfg) / ".snakemake" / "slurm_logs").rglob("*.log"))
     assert len(logs) == len(jobs)
 

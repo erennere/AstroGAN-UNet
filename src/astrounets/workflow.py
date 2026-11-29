@@ -7,10 +7,12 @@ tune      the `top` best setups of stage 1, each trained once per rate in workfl
           until its validation loss stops improving (patience). Per setup, the rate with the lowest
           validation loss wins, and the epochs it needed (times epoch_margin, within min_epochs and
           max_epochs) become the setup's epoch budget
-datasets  stage 2: every tuned setup trained on each dataset in train_on, with the chosen rate and
-          epochs, and tested on every workflow.datasets.evaluate target
-final     the final model: of the stage-2 runs trained on workflow.final.train_on (one per tuned
-          setup), the best by the stage-1 ranking rule on workflow.final.select_on (the validation
+datasets  stage 2: every tuned setup and its siblings (the same setup with the other values of the
+          grid keys in workflow.datasets.siblings, e.g. the GAN twin of a U-Net), trained on each
+          dataset in train_on with the tuned setup's rate and epochs, and tested on every
+          workflow.datasets.evaluate target
+final     the final model: of the stage-2 runs trained on workflow.final.train_on (the tuned setups
+          and their siblings), the best by the stage-1 ranking rule on workflow.final.select_on (the validation
           split, so the test numbers stay unbiased); evaluated there first if needed.
           `astrounets denoise` uses it unless it is given another model
 
@@ -155,10 +157,16 @@ def stage_runs(cfg: Config, stage: str) -> tuple[list[Run], list[tuple[dict, str
                 run_cfg = from_dict(_deep_merge(_deep_merge(base, setup), tuning), cfg.root)
                 runs.append(Run(stage, run_key(run_cfg), run_cfg, setup, []))
     elif stage == "datasets":
-        for setup, tuned in _tuned_setups(cfg):
+        tuned_setups = _tuned_setups(cfg)
+        for setup, tuned in _with_siblings(tuned_setups, w.models.grid, w.datasets.siblings):
             for name in w.datasets.train_on:
                 overrides = _deep_merge(_deep_merge(setup, tuned), {"dataset": {"name": name}})
-                run_cfg = from_dict(_deep_merge(base, overrides), cfg.root)
+                try:
+                    run_cfg = from_dict(_deep_merge(base, overrides), cfg.root)
+                except ConfigError:
+                    if any(setup == s for s, _ in tuned_setups):
+                        raise
+                    break  # a sibling that is no valid setup is left out
                 runs.append(Run(stage, run_key(run_cfg), run_cfg, setup, targets(run_cfg, w.datasets.evaluate)))
     else:
         raise ConfigError(f"unknown stage '{stage}'; stages are {STAGES}")
@@ -205,6 +213,35 @@ def _tuned_setups(cfg: Config) -> list[tuple[dict, dict]]:
     table = pd.read_csv(path).sort_values("stage1_rank")
     return [(json.loads(row.setup), {"train": {"learning_rate": float(row.learning_rate), "epochs": int(row.epochs)}})
             for row in table.itertuples()]
+
+
+def _with_siblings(tuned: list[tuple[dict, dict]], grid: dict, keys: list[str]) -> list[tuple[dict, dict]]:
+    """The tuned setups, each followed by its siblings: the same setup with every other grid value of the
+    keys in `keys` (one key at a time), trained with the tuned setup's rate and epochs. A sibling that
+    is itself a tuned setup keeps its own tuning and is not added twice."""
+    out = list(tuned)
+    seen = {_setup_text(s) for s, _ in tuned}
+    for setup, rates in tuned:
+        flat = _flat(setup)
+        for key in keys:
+            for value in grid[key]:
+                if flat.get(key) == value:
+                    continue
+                sibling = _nested({**flat, key: value})
+                if _setup_text(sibling) not in seen:
+                    seen.add(_setup_text(sibling))
+                    out.append((sibling, rates))
+    return out
+
+
+def _flat(tree: dict, prefix: str = "") -> dict:
+    out = {}
+    for k, v in tree.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f"{prefix}{k}."))
+        else:
+            out[f"{prefix}{k}"] = v
+    return out
 
 
 class Plan:
@@ -369,22 +406,64 @@ def select(cfg: Config, stage: str) -> Path:
     return {"models": rank_models, "tune": choose_tuning, "datasets": collect_results, "final": choose_final}[stage](cfg)
 
 
+GUARD_VALUES = ("completeness_rec", "completeness_noisy", "purity_rec", "purity_noisy")
+
+
+def _guard_values(summary: dict) -> dict:
+    """What the guard compares, per crop group: completeness and purity of reconstruction and noisy input."""
+    return {f"{key}_{group}": values.get(key) for group, values in summary.get("groups", {}).items()
+            for key in GUARD_VALUES}
+
+
+def guard_report(table: pd.DataFrame, groups: dict[str, float]) -> str:
+    """Per weighted crop group: how many runs reach the noisy input's completeness and purity, and the
+    median difference reconstruction - noisy input."""
+    lines = []
+    for group, weight in groups.items():
+        cols = [f"{k}_{group}" for k in GUARD_VALUES]
+        if weight <= 0 or not all(c in table for c in cols):
+            continue
+        t = table[cols].apply(pd.to_numeric, errors="coerce").dropna()
+        if t.empty:
+            continue
+        dc = t[cols[0]] - t[cols[1]]
+        dp = t[cols[2]] - t[cols[3]]
+        lines.append(f"{group}: completeness >= noisy in {int((dc >= 0).sum())}/{len(t)} runs (median rec - noisy "
+                     f"{dc.median():+.3f}, best {dc.max():+.3f}), purity >= noisy in {int((dp >= 0).sum())}/{len(t)} "
+                     f"(median {dp.median():+.3f}, best {dp.max():+.3f})")
+    return "\n".join(lines)
+
+
+def _ranked_or_explain(table: pd.DataFrame, path: Path, cfg: Config, what: str) -> Path:
+    """Write the ranking; if no run passed the guard, keep the table as <name>_failed.csv (Snakemake
+    deletes the output of a failed job) and say how far the runs are from passing."""
+    failed = path.with_name(f"{path.stem}_failed.csv")
+    shown = table.drop(columns=["setup"]).to_string(index=False)
+    if table["rank"].isna().all():
+        write_csv(table, failed)
+        report = guard_report(table, cfg.ranking.groups)
+        log.info("%s ranking (nothing passed the guard), kept in %s\n%s\n%s", what, failed, shown, report)
+        raise RuntimeError(f"no {what} run passed the guard (completeness and purity at least those of the noisy "
+                           f"input in each weighted crop group):\n{report}\nThe table with completeness and purity "
+                           f"per group is in {failed}. Train longer, or relax the guard (ranking.guard).")
+    out = write_csv(table, path)
+    failed.unlink(missing_ok=True)
+    log.info("%s ranking written to %s\n%s", what, out, shown)
+    return out
+
+
 def rank_models(cfg: Config) -> Path:
     rows = []
     for run in Plan(cfg).runs("models"):
         status = _marker(cfg, "models", run)["train"]["status"]
         row = {"key": run.key, "setup": _setup_text(run.setup), "status": status}
         if status != "diverged":
-            row.update(_eval_summary(run, *run.targets[0])["ranking"])
+            summary = _eval_summary(run, *run.targets[0])
+            row.update(summary["ranking"])
+            row.update(_guard_values(summary))
         rows.append(row)
     table = rank_table(pd.DataFrame(rows), cfg.ranking.weights, cfg.ranking.guard, cfg.ranking.groups)
-    out = write_csv(table, ranking_path(cfg))
-    shown = table.drop(columns=["setup"]).to_string(index=False)
-    log.info("stage-1 ranking written to %s\n%s", out, shown)
-    if table["rank"].isna().all():
-        raise RuntimeError("no stage-1 run passed the guard (completeness and purity at least those of the noisy "
-                           "input); see the table above. Train longer or set ranking.guard to false.")
-    return out
+    return _ranked_or_explain(table, ranking_path(cfg), cfg, "stage-1")
 
 
 def rank_table(table: pd.DataFrame, weights: dict[str, float], guard: bool = True,
@@ -497,16 +576,14 @@ def choose_final(cfg: Config) -> Path:
             if not (eval_dir(run.cfg.run_dir, dataset, split) / "summary.json").exists():
                 with run_lock(run.cfg.run_dir):
                     evaluate(run.cfg, run.cfg.run_dir, dataset, split)
-            row.update(_eval_summary(run, dataset, split)["ranking"])
+            summary = _eval_summary(run, dataset, split)
+            row.update(summary["ranking"])
+            row.update(_guard_values(summary))
         rows.append(row)
     if not rows:
         raise RuntimeError(f"stage 2 has no run trained on '{f.train_on}' (workflow.final.train_on)")
     table = rank_table(pd.DataFrame(rows), cfg.ranking.weights, cfg.ranking.guard, cfg.ranking.groups)
-    write_csv(table, final_path(cfg).parent / "ranking.csv")
-    log.info("final-model ranking on %s:\n%s", f.select_on, table.drop(columns=["setup"]).to_string(index=False))
-    if table["rank"].isna().all():
-        raise RuntimeError(f"no stage-2 model trained on '{f.train_on}' passed the guard on {f.select_on}; "
-                           "see the table above")
+    _ranked_or_explain(table, final_path(cfg).parent / "ranking.csv", cfg, f"final-model (on {f.select_on})")
     best = table.iloc[0]
     out = write_json(final_path(cfg), {
         "run": best["key"], "setup": json.loads(best["setup"]), "train_on": f.train_on,
