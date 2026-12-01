@@ -10,7 +10,12 @@
   `pilot.yaml` if it should differ there) + a rule in `validate()` if some values are impossible. No
   defaults in code. `dataset.name` selects an entry of `datasets:`, which completes the dataset section.
 - Run folders are named by `Config.run_name` and `identity_hash`; settings that do not change what a
-  model learns go in `_IDENTITY_IGNORED`.
+  model learns go in `_IDENTITY_IGNORED`. A new training option whose default reproduces the old behaviour
+  goes in `_IDENTITY_NEUTRAL` with that default, so existing runs keep their folders (the pinned hash in
+  `tests/test_config.py`).
+- Code that changes what an evaluation measures bumps `evaluate.run.EVAL_VERSION`; outdated evaluations
+  are redone by the workflow and by `astrounets reevaluate` (`workflow/helix/reevaluate.sbatch`), without
+  retraining.
 - Write results with `files.py` (temporary file + rename); never write a result file in place.
 - Tests: `python -m pytest` (about ten minutes, CPU). They run on the synthetic sky from
   `data/mock.py`; never on real data. Science invariants live in `tests/test_science.py`; the slow

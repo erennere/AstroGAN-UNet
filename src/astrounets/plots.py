@@ -4,7 +4,8 @@ Per run:      plots/history.png                    training and validation loss 
 Per eval set: eval/<dataset>_<split>/plots/
   examples.png       noisy | reconstruction | deep image, crops from both groups at several ratios
   completeness.png   completeness vs true AB magnitude, sparse and crowded crops
-  dmag_vs_mag.png    measured - true magnitude vs true magnitude, sparse and crowded crops
+  dmag_vs_mag.png    measured - true magnitude vs true magnitude, sparse and crowded crops (detected sources)
+  dmag_forced_vs_mag.png  the same with forced photometry: every deep-image source in its own aperture
   by_ratio.png       completeness, flux scatter, SSIM, PSNR vs exposure ratio on the same crops
   hexbin/<group>/<subset>_<name>.png   (detailed=True) the thesis hexbin family, see HEXBINS:
       flux ratio, Kron radius, Delta Kron radius and flux against true AB magnitude, flux and Kron
@@ -270,7 +271,8 @@ def plot_completeness(sources: pd.DataFrame, path: Path, dpi: int) -> Path:
     return _save(fig, path, dpi)
 
 
-def plot_dmag(sources: pd.DataFrame, path: Path, dpi: int) -> Path:
+def plot_dmag(sources: pd.DataFrame, path: Path, dpi: int, forced: bool = False) -> Path:
+    """Δmag against true magnitude; forced: every deep-image source in its own aperture (no detection)."""
     plt = _pyplot()
     groups = {k: v for k, v in groups_of(sources).items() if k != "overall" or len(groups_of(sources)) == 1}
     fig, axes = plt.subplots(len(groups), 2, figsize=(11, 3.8 * len(groups)), squeeze=False, sharex=True, sharey=True)
@@ -278,13 +280,16 @@ def plot_dmag(sources: pd.DataFrame, path: Path, dpi: int) -> Path:
     for r, (group, part) in enumerate(groups.items()):
         for c, kind in enumerate(("rec", "noisy")):
             ax = axes[r][c]
-            sel = part[f"matched_{kind}"].to_numpy(bool) & np.isfinite(part[f"dmag_{kind}"].to_numpy(float))
-            x, y = part["mag_true"].to_numpy(float)[sel], part[f"dmag_{kind}"].to_numpy(float)[sel]
+            col = f"dmag_forced_{kind}" if forced else f"dmag_{kind}"
+            sel = np.isfinite(part[col].to_numpy(float))
+            if not forced:
+                sel &= part[f"matched_{kind}"].to_numpy(bool)
+            x, y = part["mag_true"].to_numpy(float)[sel], part[col].to_numpy(float)[sel]
             ax.scatter(x, y, s=2, alpha=0.2, color=GROUP_COLORS[group], rasterized=True)
             cen, med, sc = _binned(x, y, bins)
             ax.errorbar(cen, med, yerr=sc, color="k", fmt="o-", ms=3, capsize=3, label="median ± robust scatter")
             ax.axhline(0, color="grey", lw=0.8)
-            ax.set_title(f"{KINDS[kind]}, {group} crops (N={sel.sum()})")
+            ax.set_title(f"{KINDS[kind]}, {group} crops (N={sel.sum()}){', forced photometry' if forced else ''}")
             ax.set_ylim(-1.5, 1.5); ax.grid(alpha=0.3)
             if c == 0:
                 ax.set_ylabel("Δmag (measured − true)")
@@ -506,6 +511,8 @@ def plot_eval(eval_dir: Path, dpi: int, detailed: bool = False) -> list[Path]:
     if len(sources):
         written.append(plot_completeness(sources, out_dir / "completeness.png", dpi))
         written.append(plot_dmag(sources, out_dir / "dmag_vs_mag.png", dpi))
+        if "dmag_forced_rec" in sources:
+            written.append(plot_dmag(sources, out_dir / "dmag_forced_vs_mag.png", dpi, forced=True))
         written += [p for p in [plot_by_ratio(samples, sources, out_dir / "by_ratio.png", dpi)] if p]
         if detailed:
             written += plot_hexbins(sources, out_dir / "hexbin", dpi)

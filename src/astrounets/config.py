@@ -25,11 +25,14 @@ class ConfigError(ValueError):
 
 SCALING_MODES = ("none", "z_scale", "robust_z", "min_max", "log_min_max")
 BOUNDED_SCALINGS = ("min_max", "log_min_max")
+LINEAR_SCALINGS = ("none", "z_scale", "robust_z", "min_max")  # scaled sums are proportional to fluxes
+SELECT_BY = ("loss", "flux")
 LOSSES = ("log_cosh", "simae", "mae", "mse", "ssim")
 MODEL_TYPES = ("unet", "gan")
 ACTIVATIONS = ("leakyrelu", "relu", "elu", "gelu")
 OUTPUT_ACTIVATIONS = ("none", "sigmoid")
-RANKING_MEASURES = ("flux_scatter", "flux_bias", "ssim", "radius_error", "ellipticity_error")
+RANKING_MEASURES = ("flux_scatter", "flux_bias", "ssim", "radius_error", "ellipticity_error",
+                    "forced_flux_scatter", "forced_flux_bias", "forced_radius_error")
 CROP_GROUPS = ("overall", "sparse", "crowded")  # evaluation groups: every crop, or by dataset.crowded_sky_fraction
 SPLITS = ("train", "val", "test")
 
@@ -138,6 +141,7 @@ class Model:
     output_activation: str
     initializer: str
     use_bias: bool
+    residual: bool
 
 
 @dataclass(frozen=True)
@@ -168,6 +172,8 @@ class Train:
     preview_samples: int
     loader_workers: int
     resume: bool
+    select_by: str
+    flux_weight: float
 
 
 @dataclass(frozen=True)
@@ -223,7 +229,7 @@ class TuneStage:
 class DatasetsStage:
     train_on: list[str]
     evaluate: list[str]
-    siblings: list[str]
+    siblings: dict
 
 
 @dataclass(frozen=True)
@@ -374,7 +380,8 @@ def _build(tp: Any, value: Any, where: str) -> Any:
 
 # ------------------------------------------------------------------------------------- loading
 # Mappings that an overriding file replaces as a whole instead of merging key by key.
-_REPLACED = {("workflow", "models", "grid"), ("workflow", "models", "set"), ("ranking", "groups")}
+_REPLACED = {("workflow", "models", "grid"), ("workflow", "models", "set"), ("ranking", "groups"),
+             ("ranking", "weights"), ("workflow", "datasets", "siblings")}
 
 
 def _deep_merge(base: dict, extra: dict, _at: tuple = ()) -> dict:
@@ -519,6 +526,11 @@ _IDENTITY_IGNORED = {
 }
 
 
+# Options added after runs were trained: at these values they are left out of the identity, so the runs
+# trained before they existed keep their folders; any other value is part of it.
+_IDENTITY_NEUTRAL = {"model": {"residual": False}, "train": {"select_by": "loss", "flux_weight": 0.0}}
+
+
 # Raised whenever code changes what a run sees, so that runs of the old code are never resumed or reused
 # (2: no-data pixels filled with the crop background instead of 0).
 DATA_VERSION = 2
@@ -533,6 +545,10 @@ def identity_hash(cfg: Config) -> str:
     for section, keys in _IDENTITY_IGNORED.items():
         for key in keys:
             ident[section].pop(key, None)
+    for section, neutral in _IDENTITY_NEUTRAL.items():
+        for key, value in neutral.items():
+            if ident[section].get(key) == value:
+                ident[section].pop(key)
     return _hash(ident)
 
 
@@ -622,6 +638,12 @@ def validate(cfg: Config) -> None:
          "train.lr_drops must be increasing fractions of train.epochs, each between 0 and 1")
     need(0 < t.lr_drop_factor <= 1, "train.lr_drop_factor must be in (0, 1]")
     need(t.patience is None or t.patience >= 1, "train.patience must be null or >= 1")
+    need(t.select_by in SELECT_BY, f"train.select_by must be one of {SELECT_BY}")
+    need(t.flux_weight >= 0, "train.flux_weight must be >= 0")
+    need(t.flux_weight == 0 or s.mode in LINEAR_SCALINGS,
+         f"train.flux_weight needs a linear scaling {LINEAR_SCALINGS}: with log_min_max scaled sums are no fluxes")
+    need(not (cfg.model.residual and cfg.model.output_activation != "none"),
+         "model.residual needs model.output_activation none (the output is input + correction)")
     need(cfg.gan.d_lr_ratio > 0, "gan.d_lr_ratio must be positive")
     need(e.split in SPLITS, f"eval.split must be one of {SPLITS}")
     need(bool(e.ratios) and all(r > 1 for r in e.ratios), "eval.ratios must all be > 1")
@@ -659,8 +681,8 @@ def _validate_workflow(cfg: Config, need) -> None:
     need(bool(w.datasets.train_on) and all(n in cfg.datasets for n in w.datasets.train_on),
          f"workflow.datasets.train_on: every name must be defined under datasets ({sorted(cfg.datasets)})")
     need(bool(w.datasets.evaluate), "workflow.datasets.evaluate needs at least one target")
-    need(all(k in w.models.grid for k in w.datasets.siblings),
-         f"workflow.datasets.siblings: every key must be a key of workflow.models.grid ({sorted(w.models.grid)})")
+    need(all(isinstance(v, list) and len(v) >= 2 for v in w.datasets.siblings.values()),
+         "workflow.datasets.siblings: each key maps to a list of at least two values, e.g. {model.type: [unet, gan]}")
     need(w.final.train_on in w.datasets.train_on,
          f"workflow.final.train_on: '{w.final.train_on}' must be one of workflow.datasets.train_on {w.datasets.train_on}")
     dataset, sep, split = w.final.select_on.partition(":")

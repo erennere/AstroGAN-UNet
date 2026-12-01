@@ -36,6 +36,12 @@ keeps its folder as long as nothing it learns from changes (the hash below); con
 since a run started are filled in from the new configuration. Never pull while the workflow runs: every
 job reads the configuration frozen at the start.
 
+When the evaluation changes (`EVAL_VERSION` in `evaluate/run.py`), existing models are measured again
+without retraining: `sbatch --array=0-9 workflow/helix/reevaluate.sbatch datasets` re-evaluates the stage-2
+models in ten GPU jobs, then `sbatch --dependency=afterok:<job id> workflow/helix/reevaluate.sbatch datasets`
+rebuilds the results table, the final choice and the report (`astrounets reevaluate --stage datasets` locally;
+a config file as the second argument for another study). Not while the workflow of that study runs.
+
 ## On a laptop or workstation
 
 | Where | Install |
@@ -79,6 +85,16 @@ Defined in the `workflow:` block of `configs/default.yaml`:
    trained on `all` (`workflow.final.train_on`), tuned setups and siblings, the best by the ranking rule on
    the validation split (`workflow.final.select_on`; evaluated there first if needed), so the test
    numbers of the chosen model stay unbiased. `runs/_workflow/final/final.json` and `ranking.csv`.
+
+**Study 2** (`configs/v2.yaml`, results in `runs_v2/`, data shared): study 1 found that its models make
+images look cleaner (SSIM, PSNR) but measure fluxes, sizes and source counts worse than the noisy input
+itself. Study 2 keeps study 1's best setup (U-Net with attention, `mae`) and tries two changes, each with
+`z_scale` and `robust_z`: residual learning (`model.residual`: the network estimates the noise and subtracts
+it from its input) and a flux term in the loss (`train.flux_weight`). Every run keeps the epoch whose
+reconstructions measure the validation sources best (`train.select_by: flux`), runs train up to 40 epochs,
+and the ranking uses forced photometry (see *Method*). Stage 1 is the 8 combinations; tuning and stage 2 as
+above, the siblings being GANs with the same residual, flux term and scaling.
+`sbatch workflow/helix/run.sbatch configs/v2.yaml`; `astrounets status -c configs/v2.yaml`.
 
 ## Using a trained model on real images
 
@@ -147,7 +163,7 @@ data/mast/originals/          downloaded *_drz.fits
 data/<dataset>/crops.parquet  every usable 256 px crop: position, split, exposure, pixel sigma, crowded
 data/<dataset>/eval_<split>.parquet   frozen evaluation inputs (crop, exposure ratio, noise seed)
 denoised/<image>_rec.fits, <image>_compare.png    astrounets denoise
-runs/<dataset>/<model>_<attn>_<scaling>_<loss>-<hash8>/
+runs/<dataset>/<model>_<attn>_<scaling>_<loss>-<hash8>/      (study 2: runs_v2/...)
     config.yaml  history.csv  train.json  checkpoints/best.keras  previews/  plots/
     eval/<dataset>_<split>/   summary.json  samples.parquet  sources.parquet  plots/
 runs/_workflow/
@@ -170,6 +186,8 @@ always shown separately, and the reconstruction always next to the noisy input o
   - `examples.png`: noisy | reconstruction | deep image, crops of both groups at low to high ratios;
   - `completeness.png`: completeness against true AB magnitude;
   - `dmag_vs_mag.png`: measured − true magnitude against true magnitude;
+  - `dmag_forced_vs_mag.png`: the same for forced photometry (every deep-image source, measured in its
+    deep-image aperture);
   - `by_ratio.png`: completeness, flux scatter, SSIM and PSNR against exposure ratio, on the crops
     evaluated at every ratio up to 16, so the curves show the effect of noise, not of which crops allow
     which ratio (high ratios are possible only for long exposures).
@@ -244,18 +262,36 @@ the same model.
   can raise a crop's standard deviation some 70x above the sky noise, so the noise nearly vanishes in scaled
   units and the whole crop (on whole images: the whole tile, a visible square) is barely denoised.
 - **Validation** uses a fixed set (`train.val_samples`) that is identical every epoch; the best
-  generator by validation reconstruction loss is kept. Runs whose losses turn NaN stop as "diverged"
+  generator by validation reconstruction loss is kept (`train.select_by: loss`), or, with `select_by: flux`,
+  the one whose reconstructions give the smallest forced-photometry flux scatter on the validation sources
+  (sparse and crowded weighted as in `ranking.groups`; a group with fewer than 10 measurable sources is left
+  out, and an epoch with none counts as worst). The pixel loss and the flux scatter do not fall together: in study 1 the
+  lowest-loss epoch often measured fluxes worse than later or earlier ones. Runs whose losses turn NaN stop as "diverged"
   and are never ranked.
+- **Residual learning** (`model.residual`): the U-Net's last layer is a correction added to its input,
+  starting at zero, so an untrained network returns the noisy input and training only has to learn
+  what to take away. Needs `model.output_activation: none`.
+- **Flux term** (`train.flux_weight`): adds weight x mean |blurred(reconstruction − target)| over Gaussian
+  blurs of 1, 2 and 4 px to the pixel loss. The blur sums the error over a source's area, so the term
+  punishes lost or added flux rather than pixel noise. Linear scalings only (`none`, `z_scale`, `robust_z`),
+  where flux in scaled units is proportional to flux.
 - **Evaluation** uses frozen noisy inputs per dataset split (identical for every model). Sources are
   detected with SEP in the deep image, the noisy input and the reconstruction with one absolute
   threshold (`eval.detect_nsigma` x noise of the noisy input) and one background (estimated on the
   deep image; separate estimates absorb more source light the noisier an image is, which made
   noisy-input fluxes up to 0.3 mag too faint in crowded fields), matched one-to-one, and measured with
   Kron fluxes, half-light radii and ellipticities. AB magnitudes come from the `PHOTFLAM`/`PHOTPLAM` headers.
+  **Forced photometry** (since `EVAL_VERSION` 2) also measures every deep-image source in the noisy input and
+  the reconstruction in its deep-image Kron aperture, whether or not detection finds it there: flux
+  scatter and bias (`forced_flux_scatter`, `forced_flux_bias`) and the half-light radius error
+  (`forced_radius_error`) then rest on the same sources for every model and are not changed by sources a
+  model loses or merges; completeness and purity report those separately.
   PSNR is computed per crop (with that crop's deep-image range) and reported as the median over crops;
   until November 2026 it came from the mean error over all crops, where a few bright crops dominated.
 - **Ranking** (stage 1): weighted mean of the ranks in flux scatter, |flux bias|, SSIM, radius error and
-  ellipticity error (`ranking.weights`). With `ranking.guard: true` only runs whose completeness and
+  ellipticity error (`ranking.weights`; study 2 uses the forced-photometry flux scatter, bias and radius
+  error; `beats_noisy_<group>` in the ranking table says whether a run's forced flux scatter is below the
+  noisy input's). With `ranking.guard: true` only runs whose completeness and
   purity are at least those of the noisy input are ranked; it is off since no stage-1 run of November
   2026 passed it, and both values stay in the ranking tables for every run. Each measure is ranked within sparse and within crowded crops, and
   the two ranks are averaged with the weights in `ranking.groups` (sparse 3, crowded 1): the study is

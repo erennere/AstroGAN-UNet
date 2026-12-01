@@ -1,4 +1,6 @@
-"""U-Net generator with optional attention gates (Oktay et al. 2018)."""
+"""U-Net generator with optional attention gates (Oktay et al. 2018) and optional residual output: the
+network then predicts a correction that is added to its input (in effect it estimates the noise and
+subtracts it). The correction layer starts at zero, so a residual network begins as the identity."""
 from __future__ import annotations
 
 import keras
@@ -50,6 +52,10 @@ def build_unet(patch_size: int, m: Model) -> keras.Model:
             skip = attention_gate(skip, x, max(1, filters // 2))
         x = layers.Concatenate()([x, skip])
         x = conv_block(x, filters, m)
-    activation = None if m.output_activation == "none" else m.output_activation
-    outputs = layers.Conv2D(1, 1, activation=activation, kernel_initializer=m.initializer, name="clean")(x)
+    if m.residual:
+        correction = layers.Conv2D(1, 1, kernel_initializer="zeros", name="correction")(x)
+        outputs = layers.Add(name="clean")([inputs, correction])
+    else:
+        activation = None if m.output_activation == "none" else m.output_activation
+        outputs = layers.Conv2D(1, 1, activation=activation, kernel_initializer=m.initializer, name="clean")(x)
     return keras.Model(inputs, outputs, name="unet")

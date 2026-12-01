@@ -34,6 +34,7 @@ from astrounets.files import atomic, write_json
 
 log = logging.getLogger(__name__)
 VAL_SEED = 1
+NO_SCORE = 1e30  # an epoch whose criterion could not be measured
 
 
 def _check_run_folder(cfg: Config) -> None:
@@ -141,13 +142,22 @@ class LearningRate(keras.callbacks.Callback):
 
 
 class RunRecorder(keras.callbacks.Callback):
-    """Per epoch: divergence check, best generator, full state, history row, previews, early stop."""
+    """Per epoch: divergence check, best generator (by validation loss, or with train.select_by: flux by the
+    forced-photometry flux scatter on the validation set), full state, history row, previews, early stop."""
 
     def __init__(self, cfg, run, generator, state, prefix, progress, val, start, save_triptychs):
         super().__init__()
         self.cfg, self.run, self.generator, self.state, self.prefix = cfg, run, generator, state, prefix
         self.progress, self.val, self.save_triptychs = progress, val, save_triptychs
         self.status = "finished"
+        self.photometry = None
+        if cfg.train.select_by == "flux":
+            from astrounets.evaluate.valflux import ValidationPhotometry
+
+            self.photometry = ValidationPhotometry(val["clean"], val["threshold"], val["crowded"], cfg.eval,
+                                                   cfg.ranking.groups)
+            log.info("validation photometry: %d deep-image sources in %d crops", self.photometry.n_sources(),
+                     len(val["clean"]))
         history = run / "history.csv"
         if history.exists():  # drop rows written after the last saved state (crash between the two)
             rows = pd.read_csv(history)
@@ -165,7 +175,22 @@ class RunRecorder(keras.callbacks.Callback):
         best_path = self.run / "checkpoints" / "best.json"
         best = json.loads(best_path.read_text(encoding="utf-8")) if best_path.exists() else {}
         return {"status": self.status, "epochs": int(self.progress["epoch"].numpy()),
-                "best_epoch": best.get("epoch"), "best_val_rec_loss": best.get("val_rec_loss")}
+                "best_epoch": best.get("epoch"), "best_val_rec_loss": best.get("val_rec_loss"),
+                "best_val_flux_scatter": best.get("val_flux_scatter"), "selected_by": self.cfg.train.select_by,
+                "best_score": best.get("val_flux_scatter" if self.cfg.train.select_by == "flux" else "val_rec_loss")}
+
+    def reconstructions(self) -> list[np.ndarray]:
+        """The generator's reconstructions of the validation set in e-/s, no-data pixels as in the inputs."""
+        from astrounets.data.scaling import Scaler
+
+        scaler = Scaler(self.cfg.scaling.mode, self.cfg.scaling.log_clip_max)
+        pred = self.generator.predict(self.val["x"], batch_size=self.cfg.eval.batch_size, verbose=0)[..., 0]
+        recs = []
+        for i, p in enumerate(pred):
+            rec = scaler.inverse(p, self.val["params"][i])
+            rec[self.val["hole"][i]] = self.val["clean"][i][self.val["hole"][i]]
+            recs.append(rec)
+        return recs
 
     def on_epoch_begin(self, epoch, logs=None):
         self.t0 = time.time()
@@ -179,16 +204,25 @@ class RunRecorder(keras.callbacks.Callback):
             self.model.stop_training = True
             return
         val_loss = logs["val_rec_loss"]
+        flux_scatter = self.photometry.score(self.reconstructions()) if self.photometry is not None else None
+        score = flux_scatter if self.photometry is not None else val_loss
+        if not np.isfinite(score):  # nothing measurable (e.g. an untrained model): worse than any real
+            score = NO_SCORE        # score, but the first epoch is still kept, so there is a best model
         ckpt = self.run / "checkpoints"
-        if val_loss < float(self.progress["best"].numpy()):
-            self.progress["best"].assign(val_loss)
+        if score < float(self.progress["best"].numpy()):
+            self.progress["best"].assign(score)
             self.progress["best_epoch"].assign(done)
             with atomic(ckpt / "best.keras") as tmp:
                 self.generator.save(tmp)
-            write_json(ckpt / "best.json", {"epoch": done, "val_rec_loss": val_loss})
+            record = {"epoch": done, "val_rec_loss": val_loss, "selected_by": self.cfg.train.select_by}
+            if flux_scatter is not None:
+                record["val_flux_scatter"] = flux_scatter
+            write_json(ckpt / "best.json", record)
         self.progress["epoch"].assign(done)
         self.state.write(self.prefix)
         row = {"epoch": done, "lr": lr_at(self.cfg.train, epoch), "seconds": round(time.time() - self.t0, 1), **logs}
+        if flux_scatter is not None:
+            row["val_flux_scatter"] = flux_scatter
         history = self.run / "history.csv"
         pd.DataFrame([row]).to_csv(history, mode="a", header=not history.exists(), index=False)
         if done % self.cfg.train.preview_every == 0 or done == self.cfg.train.epochs:

@@ -84,7 +84,8 @@ def test_shared_background_removes_the_flux_bias_of_noisy_images(cfg):
     assert own > 0.1 and abs(shared) < 0.05
 
 
-def test_perfect_reconstruction_scores_perfectly(cfg):
+def test_perfect_reconstruction_scores_perfectly(cfg, monkeypatch):
+    monkeypatch.setattr("astrounets.evaluate.metrics.MIN_SOURCES", 1)  # a single small image
     rng = np.random.default_rng(6)
     clean, sigma, _ = make_image(rng, 128, 2500.0, n_sources=8, border=False)
     noisy = add_noise(clean, sigma, 16.0, rng)
@@ -159,3 +160,66 @@ def test_psnr_is_the_median_over_crops():
             "radius_true", "ellipticity_rec", "ellipticity_noisy", "ellipticity_true"]
     out = summarise(samples, pd.DataFrame({c: pd.Series(dtype=float) for c in cols}))
     assert out["psnr_rec"] == pytest.approx(20.0)  # one wild crop (PSNR -20 dB) does not drag it down
+
+
+def test_forced_photometry_measures_every_deep_source_in_its_own_aperture(cfg, monkeypatch):
+    """Forced photometry: on the deep image it reproduces the catalogue exactly; a perfect reconstruction
+    has no error; a reconstruction that dims every pixel by 10 % is 0.114 mag too faint for every source,
+    whatever detection would have made of it."""
+    from astrounets.evaluate.detect import background, forced
+
+    monkeypatch.setattr("astrounets.evaluate.metrics.MIN_SOURCES", 1)  # a single small image
+    rng = np.random.default_rng(11)
+    clean, sigma, _ = make_image(rng, 128, 2000.0, n_sources=12, border=False)
+    noisy = add_noise(clean, sigma, 8.0, rng)
+    e, threshold = cfg.eval, cfg.eval.detect_nsigma * noisy_sigma(sigma, 8.0)
+    back = background(clean, e)
+    true = measure(clean, threshold, e, back)
+    flux, radius = forced(clean, back, true, e)
+    np.testing.assert_allclose(flux, true["flux"])
+    np.testing.assert_allclose(radius, true["radius"])
+    _, perfect = compare(clean, noisy, clean.copy(), threshold, e, 1.9e-20, 15369.0)
+    assert np.allclose(perfect["dmag_forced_rec"], 0) and perfect["matched_rec"].all()
+    dimmed = back + 0.9 * (clean - back)
+    _, src = compare(clean, noisy, dimmed.astype(np.float32), threshold, e, 1.9e-20, 15369.0)
+    assert len(src) == len(true) and np.isfinite(src["dmag_forced_noisy"]).mean() > 0.9
+    np.testing.assert_allclose(src["dmag_forced_rec"], -2.5 * np.log10(0.9), atol=1e-4)
+    samples = pd.DataFrame([{"sample_id": 0, "crowded": False, "ratio": 8.0, "n_true": len(true), "range": 1.0,
+                             "n_rec": 1, "tp_rec": 1, "mse_rec": 1.0, "ssim_rec": 1.0,
+                             "n_noisy": 1, "tp_noisy": 1, "mse_noisy": 1.0, "ssim_noisy": 1.0}])
+    result = summary(samples, src.assign(sample_id=0), [20, 30])
+    sparse = result["groups"]["sparse"]
+    assert sparse["forced_flux_bias_rec"] == pytest.approx(0.114, abs=1e-3) and sparse["forced_flux_scatter_rec"] < 1e-3
+    assert result["ranking"]["beats_noisy_sparse"] and result["ranking"]["forced_flux_bias_sparse"] == pytest.approx(0.114, abs=1e-3)
+
+
+def test_a_run_trained_before_the_new_options_is_evaluated_again_with_forced_photometry(mock_data):
+    import yaml
+
+    from astrounets.evaluate.run import EVAL_VERSION, eval_dir, evaluate, is_current
+
+    ps = mock_data.dataset.patch_size
+    inp = keras.Input((ps, ps, 1))
+    run = _fake_run(mock_data, keras.Model(inp, keras.layers.Activation("linear")(inp)))
+    saved = yaml.safe_load((run / "config.yaml").read_text())   # as written before these options existed
+    del saved["model"]["residual"], saved["train"]["select_by"], saved["train"]["flux_weight"]
+    (run / "config.yaml").write_text(yaml.safe_dump(saved))
+    eval_dir(run, "mock", "test").mkdir(parents=True, exist_ok=True)
+    (eval_dir(run, "mock", "test") / "summary.json").write_text(json.dumps({"groups": {}}))
+    assert not is_current(run, "mock", "test")
+    out = evaluate(mock_data, run, "mock", "test")
+    assert is_current(run, "mock", "test") and json.loads((out / "summary.json").read_text())["eval_version"] == EVAL_VERSION
+    groups = json.loads((out / "summary.json").read_text())["groups"]
+    for o in groups.values():   # the identity model measures exactly like the noisy input, forced or not
+        assert o["forced_flux_scatter_rec"] == pytest.approx(o["forced_flux_scatter_noisy"], abs=1e-9)
+        assert o["forced_radius_error_rec"] == pytest.approx(o["forced_radius_error_noisy"], abs=1e-9)
+
+
+def test_flux_bias_and_scatter_need_enough_sources():
+    from astrounets.evaluate.metrics import MIN_SOURCES, _robust
+
+    assert all(np.isnan(_robust(np.array([0.3]))))   # one source would have scatter 0, the best possible
+    values = np.r_[np.linspace(-0.1, 0.1, MIN_SOURCES - 1), np.nan, np.inf]
+    assert all(np.isnan(_robust(values)))
+    bias, scatter = _robust(np.r_[values, 0.0])
+    assert bias == pytest.approx(0.0, abs=1e-12) and 0 < scatter < 0.2

@@ -10,7 +10,7 @@ import pandas as pd
 
 from astrounets.config import Config
 from astrounets.data.fits_io import CropStore
-from astrounets.data.noise import add_noise, max_ratio, sample_ratio, usable
+from astrounets.data.noise import add_noise, max_ratio, noisy_sigma, sample_ratio, usable
 from astrounets.data.scaling import Scaler
 from astrounets.files import write_parquet
 
@@ -112,7 +112,7 @@ def fixed_set(rows: pd.DataFrame, store: CropStore, cfg: Config, n: int, seed: i
     rng = np.random.default_rng(seed)
     records = rows.to_dict("records")
     weights = draw_weights(rows, cfg.train.max_crowded_share)
-    xs, ys, params, cleans, noisys, holes = [], [], [], [], [], []
+    xs, ys, params, cleans, noisys, holes, thresholds, crowded = [], [], [], [], [], [], [], []
     tries = 0
     while len(xs) < n and tries < 10 * n:
         tries += 1
@@ -124,10 +124,13 @@ def fixed_set(rows: pd.DataFrame, store: CropStore, cfg: Config, n: int, seed: i
             continue
         xs.append(result[0]); ys.append(result[1]); params.append(result[2])
         cleans.append(clean); noisys.append(noisy); holes.append(hole)
+        thresholds.append(cfg.eval.detect_nsigma * noisy_sigma(row["sigma"], ratio))  # as in evaluation
+        crowded.append(bool(row.get("crowded", False)))
     if not xs:
         raise RuntimeError("could not build a single validation pair")
     return {"x": np.stack(xs), "y": np.stack(ys), "params": params, "clean": np.stack(cleans),
-            "noisy": np.stack(noisys), "hole": np.stack(holes)}
+            "noisy": np.stack(noisys), "hole": np.stack(holes), "threshold": np.array(thresholds),
+            "crowded": np.array(crowded, bool)}
 
 
 def eval_table(crops: pd.DataFrame, cfg: Config, split: str, dataset_dir: Path) -> pd.DataFrame:

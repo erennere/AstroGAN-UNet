@@ -19,6 +19,9 @@ Single steps (for checks and debugging)
   info       print the resolved config and the run folder
   smoke      the whole workflow on a synthetic sky (a few minutes on a CPU)
 
+After changing the evaluation
+  reevaluate evaluate a stage's trained runs again (--stage, --part i/n for SLURM arrays)
+
 Used by the workflow itself: job, select.
 """
 from __future__ import annotations
@@ -81,6 +84,10 @@ def parser() -> argparse.ArgumentParser:
     _config_args(sub.add_parser("info", help="print the resolved config and run folder"))
     p = sub.add_parser("smoke", help="whole workflow on a synthetic sky")
     p.add_argument("--keep", action="store_true", help="keep the results of an earlier smoke run")
+    p = sub.add_parser("reevaluate", help="evaluate the trained runs of a stage again with the current evaluation")
+    _config_args(p)
+    p.add_argument("--stage", choices=STAGES, required=True)
+    p.add_argument("--part", default=None, metavar="I/N", help="every N-th run from the I-th (SLURM array tasks)")
     p = sub.add_parser("job", help=argparse.SUPPRESS); _config_args(p)
     p.add_argument("stage", choices=STAGES); p.add_argument("key")
     p = sub.add_parser("select", help=argparse.SUPPRESS); _config_args(p)
@@ -186,6 +193,10 @@ def _dispatch(args) -> int:
     elif cmd == "smoke":
         from astrounets.smoke import smoke
         print(smoke(fresh=not args.keep))
+    elif cmd == "reevaluate":
+        from astrounets.workflow import reevaluate
+        for line in reevaluate(_load(args), args.stage, args.part):
+            print(line)
     elif cmd == "job":
         from astrounets.workflow import job
         print(job(_load(args), args.stage, args.key))

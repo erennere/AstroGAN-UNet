@@ -25,6 +25,10 @@ from astrounets.files import atomic, write_json, write_parquet
 
 log = logging.getLogger(__name__)
 
+# Raised whenever the evaluation measures something new, so that older evaluations are redone
+# (2: forced photometry of every deep-image source in its own aperture).
+EVAL_VERSION = 2
+
 
 def example_ids(table: pd.DataFrame, n: int) -> set:
     """Samples kept for examples.png: crops from both groups (sparse and crowded), each crop at another
@@ -45,6 +49,12 @@ def example_ids(table: pd.DataFrame, n: int) -> set:
 
 def eval_dir(run_dir: Path, dataset: str, split: str) -> Path:
     return Path(run_dir) / "eval" / f"{dataset}_{split}"
+
+
+def is_current(run_dir: Path, dataset: str, split: str) -> bool:
+    """True if the run has been evaluated on dataset:split with this version of the evaluation."""
+    path = eval_dir(run_dir, dataset, split) / "summary.json"
+    return path.exists() and json.loads(path.read_text(encoding="utf-8")).get("eval_version", 1) == EVAL_VERSION
 
 
 def evaluate(cfg: Config, run_dir: Path | None = None, dataset: str | None = None, split: str | None = None) -> Path:
@@ -103,7 +113,8 @@ def evaluate(cfg: Config, run_dir: Path | None = None, dataset: str | None = Non
         np.savez_compressed(tmp, **images, **labels)
     result = summary(samples_df, sources_df, e.mag_bins)
     best_info = json.loads((run_dir / "checkpoints" / "best.json").read_text(encoding="utf-8"))
-    result.update({"run": run_dir.name, "dataset": dataset, "split": split, "checkpoint_epoch": best_info["epoch"]})
+    result.update({"run": run_dir.name, "dataset": dataset, "split": split, "checkpoint_epoch": best_info["epoch"],
+                   "eval_version": EVAL_VERSION})
     write_json(out / "summary.json", result)  # written last: its presence means "evaluated"
     for group, o in result["groups"].items():
         log.info("evaluate %s on %s/%s, %s crops (%d samples): completeness %.3f (noisy %.3f), flux scatter %.3f mag, "

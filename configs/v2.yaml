@@ -1,0 +1,41 @@
+# Study 2: the denoiser trained and judged on photometry.
+# Study 1 (configs/default.yaml, results in runs/) found that pixel-trained models make images look
+# cleaner but measure fluxes, sizes and source counts worse than the noisy input itself. Study 2 asks
+# which of two changes fixes that, with z_scale and robust_z: residual learning (the network estimates the
+# noise and subtracts it) and a flux term in the loss. Every run keeps the epoch whose reconstructions
+# measure the validation sources best (forced photometry), and runs are ranked on forced photometry.
+# Fixed at study 1's best: U-Net with attention and mae loss; GANs only as stage-2 siblings.
+# Data are shared with study 1 (data/); results go to runs_v2/, so study 1 stays as it is.
+#   sbatch workflow/helix/run.sbatch configs/v2.yaml        progress: .venv/bin/astrounets status -c configs/v2.yaml
+base: default.yaml
+
+paths:
+  runs: runs_v2
+
+model:
+  type: unet
+  attention: true
+
+train:
+  loss: mae
+  select_by: flux
+
+ranking:
+  weights:                 # forced photometry: every deep-image source measured in its own aperture
+    forced_flux_scatter: 1.0
+    forced_flux_bias: 1.0
+    ssim: 1.0
+    forced_radius_error: 0.5
+    ellipticity_error: 0.5
+
+workflow:
+  models:
+    set:                   # stage 1: up to 40 epochs, stopping 10 epochs after the best one
+      train.epochs: 40
+      train.patience: 10
+      train.lr_drops: []
+    grid:                  # 8 runs
+      model.residual: [false, true]
+      train.flux_weight: [0.0, 1.0]
+      scaling.mode: [z_scale, robust_z]
+    evaluate: [own:val]

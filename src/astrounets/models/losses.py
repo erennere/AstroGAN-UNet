@@ -50,3 +50,34 @@ def ssim(y_true, y_pred, win_size: int = 11, win_sigma: float = 1.5, k1: float =
 
 
 LOSSES = {"mae": mae, "mse": mse, "simae": simae, "log_cosh": log_cosh, "ssim": ssim}
+
+FLUX_SCALES = (1.0, 2.0, 4.0)  # pixels
+
+
+def _gaussian_kernel(sigma: float):
+    half = int(round(3 * sigma))
+    coords = tf.cast(tf.range(-half, half + 1), tf.float32)
+    g = tf.exp(-0.5 * (coords / sigma) ** 2)
+    g = g / tf.reduce_sum(g)
+    return (g[:, None] * g[None, :])[:, :, None, None]
+
+
+def flux_term(y_true, y_pred):
+    """Mean |residual blurred with a Gaussian| at FLUX_SCALES: light moved, added or lost within a few
+    pixels. Pixel noise in the residual averages out under the blur, systematic errors do not. In units
+    of the scaled image, so with a linear scaling it is proportional to a local flux error."""
+    r = y_pred - y_true
+    terms = [tf.reduce_mean(tf.abs(tf.nn.conv2d(r, _gaussian_kernel(s), strides=1, padding="SAME"))) for s in FLUX_SCALES]
+    return tf.add_n(terms) / len(terms)
+
+
+def with_flux_term(base, weight: float):
+    """The reconstruction loss `base` plus weight x flux_term (weight 0: `base` itself)."""
+    if weight == 0:
+        return base
+
+    def loss(y_true, y_pred):
+        return base(y_true, y_pred) + weight * flux_term(y_true, y_pred)
+
+    loss.__name__ = f"{base.__name__}+flux"
+    return loss

@@ -106,13 +106,13 @@ def test_epoch_budget_respects_min_and_max(tmp_path):
 def test_setups_may_not_change_dataset_settings(tmp_path):
     with pytest.raises(ConfigError, match="changes the settings of dataset 'all'"):
         stage_runs(_study(tmp_path, "workflow.models.grid={dataset.min_valid_fraction: [0.5, 0.9]}",
-                          "workflow.datasets.siblings=[]"), "models")
+                          "workflow.datasets.siblings={}"), "models")
 
 
 def test_setups_that_are_the_same_run_are_rejected(tmp_path):
     with pytest.raises(ConfigError, match="are the same run"):
         stage_runs(_study(tmp_path, "workflow.models.grid={train.loader_workers: [1, 2]}",
-                          "workflow.datasets.siblings=[]"), "models")
+                          "workflow.datasets.siblings={}"), "models")
 
 
 def test_plan_follows_a_new_ranking(tmp_path):
@@ -276,7 +276,7 @@ def test_a_failed_guard_keeps_the_table_and_says_how_far_off_the_runs_are(tmp_pa
 
 def test_siblings_take_the_tuning_of_their_setup_and_are_not_doubled(tmp_path):
     """Stage 2 trains each tuned setup and its sibling (other model type) with the tuned rate and epochs; a
-    sibling that was tuned itself keeps its own tuning; siblings: [] trains the tuned setups only."""
+    sibling that was tuned itself keeps its own tuning; siblings: {} trains the tuned setups only."""
     cfg = _study(tmp_path)
     runs = stage_runs(cfg, "models")[0]
     pick = lambda t, a, s, l: next(r for r in runs if (r.cfg.model.type, r.cfg.model.attention, r.cfg.scaling.mode,
@@ -291,7 +291,56 @@ def test_siblings_take_the_tuning_of_their_setup_and_are_not_doubled(tmp_path):
     got = {(r.cfg.model.type, r.cfg.train.loss): (r.cfg.train.learning_rate, r.cfg.train.epochs) for r in stage2}
     assert got == {("unet", "mae"): (0.0001, 30), ("gan", "mae"): (0.0005, 40),  # both tuned: own tuning each
                    ("unet", "simae"): (0.0002, 50), ("gan", "simae"): (0.0002, 50)}  # sibling: its setup's tuning
-    only = _study(tmp_path, "workflow.datasets.siblings=[]")
+    only = _study(tmp_path, "workflow.datasets.siblings={}")
     assert len(stage_runs(only, "datasets")[0]) == 3 * 3
     with pytest.raises(ConfigError, match="siblings"):
-        _study(tmp_path, "workflow.datasets.siblings=[model.depth]")
+        _study(tmp_path, "workflow.datasets.siblings={model.type: [gan]}")
+
+
+def test_study_2_varies_residual_flux_term_and_scaling_around_study_1s_best(tmp_path):
+    cfg = load_config(ROOT / "configs" / "v2.yaml", [f"paths.data={tmp_path / 'data'}", f"paths.runs={tmp_path / 'runs_v2'}"])
+    runs = stage_runs(cfg, "models")[0]
+    assert len(runs) == 8 and {r.cfg.run_name.rsplit("_", 1)[0] for r in runs} == {"unet_attn_z_scale", "unet_attn_robust_z"}
+    assert all(r.cfg.train.loss == "mae" and r.cfg.train.select_by == "flux" and r.cfg.train.epochs == 40 for r in runs)
+    assert {(r.cfg.model.residual, r.cfg.train.flux_weight) for r in runs} == {(False, 0.0), (False, 1.0), (True, 0.0), (True, 1.0)}
+    assert cfg.ranking.weights == {"forced_flux_scatter": 1.0, "forced_flux_bias": 1.0, "ssim": 1.0,
+                                   "forced_radius_error": 0.5, "ellipticity_error": 0.5}
+    # stage 2: each tuned setup and its GAN sibling, with the same residual / flux term / scaling
+    _fake_ranking(cfg, order=[7, 0, 3])
+    choice_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"stage1_rank": i + 1, "setup": json.dumps(r.setup, sort_keys=True), "learning_rate": 0.0002,
+                   "best_epoch": 20, "epochs": 24, "still_improving": False, "val_loss_by_rate": "{}"}
+                  for i, r in enumerate(stage_runs(cfg, "tune")[0][::3])]).to_csv(choice_path(cfg), index=False)
+    stage2 = [r for r in stage_runs(cfg, "datasets")[0] if r.cfg.dataset.name == "all"]
+    assert sorted(r.cfg.model.type for r in stage2) == ["gan"] * 3 + ["unet"] * 3
+    pairs = {(r.cfg.model.residual, r.cfg.train.flux_weight, r.cfg.scaling.mode) for r in stage2}
+    assert len(pairs) == 3 and all(r.cfg.train.loss == "mae" and r.cfg.train.select_by == "flux" for r in stage2)
+
+
+def test_reevaluate_redoes_outdated_evaluations_of_trained_runs_only(tmp_path, monkeypatch):
+    import astrounets.evaluate.run as er
+    from astrounets.workflow import reevaluate
+
+    cfg = _study(tmp_path, "workflow.models.grid={model.type: [unet], model.attention: [true], scaling.mode: [z_scale, robust_z], train.loss: [mae, log_cosh]}")
+    runs = stage_runs(cfg, "models")[0]
+    assert len(runs) == 4
+    for run, status in zip(runs, ["finished", "finished", "diverged", None]):
+        run.cfg.run_dir.mkdir(parents=True)
+        if status:
+            write_json(run.cfg.run_dir / "train.json", {"status": status})
+    old, current = runs[0].cfg.run_dir, runs[1].cfg.run_dir
+    (old / "eval" / "all_val").mkdir(parents=True)          # its target, evaluated before forced photometry
+    (old / "eval" / "all_val" / "summary.json").write_text("{}")
+    (old / "eval" / "faber_test").mkdir(parents=True)       # evaluated elsewhere too: redone as well
+    (old / "eval" / "faber_test" / "summary.json").write_text(json.dumps({"eval_version": 1}))
+    (current / "eval" / "all_val").mkdir(parents=True)
+    (current / "eval" / "all_val" / "summary.json").write_text(json.dumps({"eval_version": er.EVAL_VERSION}))
+
+    calls = []
+    monkeypatch.setattr(er, "evaluate", lambda c, run_dir, dataset, split: calls.append((run_dir.name, dataset, split)))
+    assert len(reevaluate(cfg, "models")) == 2
+    assert sorted(calls) == [(old.name, "all", "val"), (old.name, "faber", "test")]
+    calls.clear()
+    assert reevaluate(cfg, "models", part="1/2") == [] and calls == []   # runs[1] (current) and runs[3] (untrained)
+    with pytest.raises(ValueError):
+        reevaluate(cfg, "models", part="2/2")

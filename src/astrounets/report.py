@@ -30,6 +30,7 @@ from astrounets.workflow import Plan, choice_path, final_path, ranking_path, rep
 log = logging.getLogger(__name__)
 
 MEASURES = {  # summary key (per group) -> (label, transform)
+    "forced_flux_scatter": ("forced flux scatter [mag] (noisy input: in the tables)", lambda g: g.get("forced_flux_scatter_rec", np.nan)),
     "flux_scatter": ("flux scatter [mag]", lambda g: g["flux_scatter_rec"]),
     "flux_bias": ("|flux bias| [mag]", lambda g: abs(g["flux_bias_rec"])),
     "completeness_gain": ("completeness gain (reconstruction − noisy)", lambda g: g["completeness_rec"] - g["completeness_noisy"]),

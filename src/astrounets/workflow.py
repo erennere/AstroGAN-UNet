@@ -158,7 +158,7 @@ def stage_runs(cfg: Config, stage: str) -> tuple[list[Run], list[tuple[dict, str
                 runs.append(Run(stage, run_key(run_cfg), run_cfg, setup, []))
     elif stage == "datasets":
         tuned_setups = _tuned_setups(cfg)
-        for setup, tuned in _with_siblings(tuned_setups, w.models.grid, w.datasets.siblings):
+        for setup, tuned in _with_siblings(tuned_setups, w.datasets.siblings, _flat(base)):
             for name in w.datasets.train_on:
                 overrides = _deep_merge(_deep_merge(setup, tuned), {"dataset": {"name": name}})
                 try:
@@ -215,17 +215,18 @@ def _tuned_setups(cfg: Config) -> list[tuple[dict, dict]]:
             for row in table.itertuples()]
 
 
-def _with_siblings(tuned: list[tuple[dict, dict]], grid: dict, keys: list[str]) -> list[tuple[dict, dict]]:
-    """The tuned setups, each followed by its siblings: the same setup with every other grid value of the
-    keys in `keys` (one key at a time), trained with the tuned setup's rate and epochs. A sibling that
-    is itself a tuned setup keeps its own tuning and is not added twice."""
+def _with_siblings(tuned: list[tuple[dict, dict]], siblings: dict, base: dict) -> list[tuple[dict, dict]]:
+    """The tuned setups, each followed by its siblings: the same setup with every other value listed for a
+    key in `siblings` (one key at a time; a key the setup does not set has its value from `base`, the flat
+    config), trained with the tuned setup's rate and epochs. A sibling that is itself a tuned setup keeps
+    its own tuning and is not added twice."""
     out = list(tuned)
     seen = {_setup_text(s) for s, _ in tuned}
     for setup, rates in tuned:
         flat = _flat(setup)
-        for key in keys:
-            for value in grid[key]:
-                if flat.get(key) == value:
+        for key, values in siblings.items():
+            for value in values:
+                if flat.get(key, base.get(key)) == value:
                     continue
                 sibling = _nested({**flat, key: value})
                 if _setup_text(sibling) not in seen:
@@ -345,7 +346,7 @@ def run_job(run: Run) -> dict:
 
 
 def _run_job(run: Run) -> dict:
-    from astrounets.evaluate.run import eval_dir, evaluate
+    from astrounets.evaluate.run import evaluate, is_current
     from astrounets.plots import make_plots
     from astrounets.train import train, train_result
 
@@ -355,7 +356,7 @@ def _run_job(run: Run) -> dict:
     evaluations = []
     if result["status"] != "diverged":
         for dataset, split in run.targets:
-            if not (eval_dir(run_dir, dataset, split) / "summary.json").exists():
+            if not is_current(run_dir, dataset, split):
                 evaluate(cfg, run_dir, dataset, split)
             evaluations.append(f"{dataset}:{split}")
     make_plots(cfg, run_dir, detailed=cfg.plots.hexbins and run.stage in ("datasets", "single"))  # final models
@@ -410,9 +411,13 @@ GUARD_VALUES = ("completeness_rec", "completeness_noisy", "purity_rec", "purity_
 
 
 def _guard_values(summary: dict) -> dict:
-    """What the guard compares, per crop group: completeness and purity of reconstruction and noisy input."""
-    return {f"{key}_{group}": values.get(key) for group, values in summary.get("groups", {}).items()
-            for key in GUARD_VALUES}
+    """What the guard compares, per crop group: completeness and purity of reconstruction and noisy input;
+    and the noisy input's forced flux scatter, next to the reconstruction's (forced_flux_scatter_<group>)."""
+    out = {f"{key}_{group}": values.get(key) for group, values in summary.get("groups", {}).items()
+           for key in GUARD_VALUES}
+    out.update({f"forced_flux_scatter_noisy_{group}": values.get("forced_flux_scatter_noisy")
+                for group, values in summary.get("groups", {}).items()})
+    return out
 
 
 def guard_report(table: pd.DataFrame, groups: dict[str, float]) -> str:
@@ -509,16 +514,21 @@ def choose_tuning(cfg: Config) -> Path:
         result = _marker(cfg, "tune", run)["train"]
         rows.append({"setup": _setup_text(run.setup), "learning_rate": run.cfg.train.learning_rate, **result})
     table = pd.DataFrame(rows)
+    # each run's own criterion (train.select_by): its validation loss, or its validation flux scatter;
+    # runs trained before best_score existed have the loss only
+    if "best_score" not in table:
+        table["best_score"] = np.nan
+    table["best_score"] = table["best_score"].fillna(table["best_val_rec_loss"])
     choices = []
     for rank, setup in enumerate(_top_setups(cfg), start=1):
         group = table[(table["setup"] == _setup_text(setup)) & table["status"].ne("diverged")
-                      & table["best_val_rec_loss"].notna()]
+                      & table["best_score"].notna()]
         if group.empty:
             log.warning("every tuning run of setup %s diverged; the setup is dropped", _setup_text(setup))
             continue
-        best = group.loc[group["best_val_rec_loss"].astype(float).idxmin()]
+        best = group.loc[group["best_score"].astype(float).idxmin()]
         epochs = int(min(max(math.ceil(best["best_epoch"] * t.epoch_margin), t.min_epochs), t.max_epochs))
-        losses = {f"{r:g}": float(v) for r, v in zip(group["learning_rate"], group["best_val_rec_loss"])}
+        losses = {f"{r:g}": float(v) for r, v in zip(group["learning_rate"], group["best_score"])}
         # best loss in the very last epoch of a run that was not stopped early: it may still be improving
         still_improving = best["status"] == "finished" and int(best["best_epoch"]) >= t.max_epochs
         if still_improving:
@@ -562,7 +572,7 @@ def choose_final(cfg: Config) -> Path:
     """The final model: the stage-2 runs trained on final.train_on, ranked on final.select_on with the
     ranking rule of stage 1 (weights, crop groups, guard). Runs not yet evaluated there are evaluated
     first (a study started before this step existed evaluated stage 2 on the test sets only)."""
-    from astrounets.evaluate.run import eval_dir, evaluate
+    from astrounets.evaluate.run import evaluate, is_current
 
     f = cfg.workflow.final
     dataset, split = targets(cfg, [f.select_on])[0]
@@ -573,7 +583,7 @@ def choose_final(cfg: Config) -> Path:
         status = _marker(cfg, "datasets", run)["train"]["status"]
         row = {"key": run.key, "setup": _setup_text(run.setup), "status": status}
         if status != "diverged":
-            if not (eval_dir(run.cfg.run_dir, dataset, split) / "summary.json").exists():
+            if not is_current(run.cfg.run_dir, dataset, split):
                 with run_lock(run.cfg.run_dir):
                     evaluate(run.cfg, run.cfg.run_dir, dataset, split)
             summary = _eval_summary(run, dataset, split)
@@ -591,6 +601,43 @@ def choose_final(cfg: Config) -> Path:
         "ranked": int(table["rank"].notna().sum())})
     log.info("final model: %s (score %.3f of %d candidates)", best["key"], best["score"], len(table))
     return out
+
+
+def reevaluate(cfg: Config, stage: str, part: str | None = None) -> list[str]:
+    """Evaluate the trained runs of a stage again with the current evaluation (EVAL_VERSION), on their
+    targets and wherever else they were evaluated (e.g. the final model's validation split); runs whose
+    evaluations are current are skipped. part 'i/n' takes every n-th run from the i-th (a SLURM array).
+    Run without part on the datasets stage, it then redoes results.csv, the final choice and the report."""
+    from astrounets.evaluate.run import eval_dir, evaluate, is_current
+    from astrounets.train import train_result
+
+    runs = Plan(cfg).runs(stage)
+    i, n = (int(v) for v in part.split("/")) if part else (0, 1)
+    if not (n >= 1 and 0 <= i < n):
+        raise ValueError(f"--part must be i/n with 0 <= i < n, got {part}")
+    done = []
+    for run in runs[i::n]:
+        run_dir = run.cfg.run_dir
+        result = train_result(run_dir)
+        if result is None or result["status"] == "diverged":
+            continue
+        where = set(run.targets)
+        if (run_dir / "eval").exists():
+            where |= {tuple(p.name.rsplit("_", 1)) for p in (run_dir / "eval").iterdir() if (p / "summary.json").exists()}
+        for dataset, split in sorted(where):
+            if not is_current(run_dir, dataset, split):
+                with run_lock(run_dir):
+                    evaluate(run.cfg, run_dir, dataset, split)
+                done.append(f"{run.key} on {dataset}:{split}")
+    log.info("re-evaluated %d evaluations of stage %s (part %d/%d)", len(done), stage, i, n)
+    if stage == "datasets" and n == 1 and results_path(cfg).exists():
+        from astrounets.report import make_report
+
+        collect_results(cfg)
+        if final_path(cfg).exists():
+            choose_final(cfg)
+        make_report(cfg)
+    return done
 
 
 def final_model(cfg: Config) -> Path:

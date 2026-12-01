@@ -42,6 +42,10 @@ def test_types_are_checked():
     (["train.loss=ssim", "scaling.mode=z_scale"], "ssim needs a bounded scaling"),
     (["train.loss=ssim", "scaling.mode=none"], "ssim needs a bounded scaling"),
     (["train.loss=ssim", "scaling.mode=robust_z"], "ssim needs a bounded scaling"),
+    (["train.flux_weight=1.0", "scaling.mode=log_min_max"], "flux_weight needs a linear scaling"),
+    (["train.flux_weight=-1.0"], "flux_weight must be >= 0"),
+    (["train.select_by=psnr"], "select_by must be one of"),
+    (["model.residual=true", "model.output_activation=sigmoid", "scaling.mode=min_max"], "residual needs model.output_activation none"),
     (["model.output_activation=sigmoid"], "sigmoid needs a bounded scaling"),
     (["model.depth=6", "dataset.patch_size=48"], "divisible"),
     (["mast.split={train: 50, val: 20, test: 20}"], "sum to 100"),
@@ -126,3 +130,15 @@ def test_ranking_groups_are_replaced_not_merged():
     cfg = load_config(DEFAULT, ["ranking.groups={sparse: 1}"])
     assert cfg.ranking.groups == {"sparse": 1}
     assert load_config(DEFAULT).ranking.groups == {"sparse": 3.0, "crowded": 1.0}
+
+
+def test_runs_trained_before_the_new_options_keep_their_folders():
+    """model.residual, train.select_by and train.flux_weight are left out of the run identity at their
+    neutral values, so the runs of the first study keep their folders; other values make new runs.
+    (The folder name below is the default config's before these options existed.)"""
+    from astrounets.config import identity_hash
+
+    cfg = load_config(DEFAULT)
+    assert cfg.run_dir.name == "unet_attn_z_scale_log_cosh-274b6d85"
+    for change in (["model.residual=true"], ["train.select_by=flux"], ["train.flux_weight=0.5"]):
+        assert identity_hash(load_config(DEFAULT, change)) != cfg.run_hash, change

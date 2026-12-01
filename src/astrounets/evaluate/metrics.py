@@ -6,7 +6,7 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter
 
 from astrounets.config import Eval
-from astrounets.evaluate.detect import background, measure
+from astrounets.evaluate.detect import background, forced, measure
 from astrounets.evaluate.match import match
 
 JY_PER_FLAM_A2 = 1e23 / 2.99792458e18  # f_nu[Jy] = f_lambda * lambda^2 * this
@@ -41,7 +41,9 @@ def ssim(x: np.ndarray, y: np.ndarray, win_size: int = 11, win_sigma: float = 1.
 def compare(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, threshold: float, e: Eval,
             photflam: float, photplam: float) -> tuple[dict, pd.DataFrame]:
     """Detect in all three images with the same absolute threshold and the same background (estimated
-    on the deep image) and match to the deep image."""
+    on the deep image) and match to the deep image. Forced photometry besides: every deep-image source
+    measured in its own aperture in the noisy input and the reconstruction (*_forced_* columns), so
+    photometry is compared on the same sources and apertures, free of detection and deblending."""
     back = background(clean, e)
     true = measure(clean, threshold, e, back)
     found = {"rec": measure(rec, threshold, e, back), "noisy": measure(noisy, threshold, e, back)}
@@ -52,6 +54,12 @@ def compare(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, threshold: fl
     })
     sources["mag_true"] = ab_mag(sources["flux_true"], photflam, photplam)
     sample = {"n_true": len(true), "range": float(clean.max() - clean.min())}
+    for kind, image in (("rec", rec), ("noisy", noisy)):
+        flux, radius = forced(image, back, true, e)
+        sources[f"flux_forced_{kind}"], sources[f"radius_forced_{kind}"] = flux, radius
+        with np.errstate(divide="ignore", invalid="ignore"):
+            ratio = flux / sources["flux_true"].to_numpy(float)
+            sources[f"dmag_forced_{kind}"] = np.where(ratio > 0, -2.5 * np.log10(ratio), np.nan)
     for kind, cat in found.items():
         i_true, i_found = match(true[["x", "y"]].to_numpy(), cat[["x", "y"]].to_numpy(), e.match_radius)
         for col in ("flux", "radius", "kron_radius", "ellipticity"):
@@ -73,9 +81,13 @@ def compare(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, threshold: fl
     return sample, sources
 
 
+MIN_SOURCES = 10  # fewer measured sources give no bias or scatter (one source has scatter 0)
+
+
 def _robust(values: np.ndarray) -> tuple[float, float]:
+    """Median and robust scatter (1.4826 MAD) of the finite values; NaN for fewer than MIN_SOURCES."""
     v = values[np.isfinite(values)]
-    if v.size == 0:
+    if v.size < MIN_SOURCES:
         return float("nan"), float("nan")
     med = float(np.median(v))
     return med, float(1.4826 * np.median(np.abs(v - med)))
@@ -96,6 +108,7 @@ def summarise(samples: pd.DataFrame, sources: pd.DataFrame) -> dict:
         with np.errstate(divide="ignore", invalid="ignore"):
             psnr = 10 * np.log10(samples["range"].to_numpy(float) ** 2 / samples[f"mse_{kind}"].to_numpy(float))
         psnr = psnr[np.isfinite(psnr)]
+        out.update(_forced_measures(sources, kind))
         out.update({
             f"completeness_{kind}": float(tp / n_true) if n_true else float("nan"),
             f"purity_{kind}": float(tp / n_found) if n_found else float("nan"),
@@ -107,6 +120,20 @@ def summarise(samples: pd.DataFrame, sources: pd.DataFrame) -> dict:
             f"psnr_{kind}": float(np.median(psnr)) if psnr.size else float("nan"),
         })
     return out
+
+
+def _forced_measures(sources: pd.DataFrame, kind: str) -> dict:
+    """Forced photometry over every deep-image source: Δmag bias and robust scatter, the share of sources
+    whose forced flux is not positive (no magnitude), median |radius / true radius - 1|."""
+    if len(sources) == 0 or f"dmag_forced_{kind}" not in sources:
+        return {f"forced_{k}_{kind}": float("nan") for k in ("flux_bias", "flux_scatter", "nonpositive", "radius_error")}
+    dmag = sources[f"dmag_forced_{kind}"].to_numpy(float)
+    bias, scatter = _robust(dmag)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r_err = np.abs(sources[f"radius_forced_{kind}"].to_numpy(float) / sources["radius_true"].to_numpy(float) - 1)
+    return {f"forced_flux_bias_{kind}": bias, f"forced_flux_scatter_{kind}": scatter,
+            f"forced_nonpositive_{kind}": float(np.mean(~np.isfinite(dmag))),
+            f"forced_radius_error_{kind}": float(np.nanmedian(r_err)) if np.isfinite(r_err).any() else float("nan")}
 
 
 def crop_groups(samples: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -133,17 +160,25 @@ def summary(samples: pd.DataFrame, sources: pd.DataFrame, mag_bins: list[float])
         for kind in ("rec", "noisy"):
             row[f"completeness_{kind}"] = float(sources.loc[sel, f"matched_{kind}"].mean()) if sel.any() else float("nan")
             row[f"flux_bias_{kind}"], row[f"flux_scatter_{kind}"] = _robust(sources.loc[sel, f"dmag_{kind}"].to_numpy(float))
+            if f"dmag_forced_{kind}" in sources:
+                row[f"forced_flux_bias_{kind}"], row[f"forced_flux_scatter_{kind}"] = _robust(
+                    sources.loc[sel, f"dmag_forced_{kind}"].to_numpy(float))
         per_mag.append(row)
-    # ranking measures per group: <measure>_<group>, guard_ok_<group>, n_samples_<group>
+    # ranking measures per group: <measure>_<group>, guard_ok_<group>, n_samples_<group>; beats_noisy_<group>:
+    # forced flux scatter of the reconstruction at most that of the noisy input (reported, not a filter)
     ranking = {}
     for name, g in groups.items():
         ranking.update({
             f"flux_scatter_{name}": g["flux_scatter_rec"],
             f"flux_bias_{name}": abs(g["flux_bias_rec"]),
+            f"forced_flux_scatter_{name}": g["forced_flux_scatter_rec"],
+            f"forced_flux_bias_{name}": abs(g["forced_flux_bias_rec"]),
+            f"forced_radius_error_{name}": g["forced_radius_error_rec"],
             f"ssim_{name}": g["ssim_rec"],
             f"radius_error_{name}": g["radius_error_rec"],
             f"ellipticity_error_{name}": g["ellipticity_error_rec"],
             f"guard_ok_{name}": bool(g["completeness_rec"] >= g["completeness_noisy"] and g["purity_rec"] >= g["purity_noisy"]),
+            f"beats_noisy_{name}": bool(g["forced_flux_scatter_rec"] <= g["forced_flux_scatter_noisy"]),
             f"n_samples_{name}": g["n_samples"],
         })
     return {"overall": overall, "groups": groups, "per_ratio": per_ratio, "per_mag": per_mag, "ranking": ranking}

@@ -76,3 +76,35 @@ def test_losses_are_zero_for_perfect_prediction(name):
     y = tf.random.uniform((2, 32, 32, 1))
     assert float(LOSSES[name](y, y)) == pytest.approx(0, abs=1e-5)
     assert float(LOSSES[name](y, y + 0.3)) > 0
+
+
+@pytest.mark.parametrize("model_type", ["unet", "gan"])
+def test_residual_generator_starts_as_the_identity_and_learns(model_type):
+    """model.residual: output = input + correction; the correction layer starts at zero, so the untrained
+    network returns its input, and training moves it away from that."""
+    cfg = load_config(SMOKE, TINY + ["model.residual=true", f"model.type={model_type}"])
+    model, generator, _ = build(cfg)
+    x = np.random.default_rng(0).normal(size=(4, 32, 32, 1)).astype(np.float32)
+    np.testing.assert_allclose(np.asarray(generator(x, training=False)), x, atol=1e-6)
+    from astrounets.models import optimizers
+    model.compile(*optimizers(cfg))
+    model.fit(x, x * 0.5, epochs=2, batch_size=4, verbose=0)
+    assert not np.allclose(np.asarray(generator(x, training=False)), x, atol=1e-4)
+
+
+def test_flux_term_sees_moved_light_but_little_of_pixel_noise():
+    from astrounets.models.losses import LOSSES, flux_term, mae, with_flux_term
+
+    rng = np.random.default_rng(1)
+    y = rng.normal(size=(2, 64, 64, 1)).astype(np.float32)
+    assert float(flux_term(y, y)) == 0.0
+    noise = rng.normal(0, 0.1, y.shape).astype(np.float32)
+    shifted = np.roll(y, 1, axis=2)  # every structure moved by one pixel
+    assert float(flux_term(y, y + noise)) < 0.3 * float(mae(y, y + noise)), "white noise averages out under the blur"
+    # a constant offset (added light) does not average out (a little less than 0.1: the blur sees zeros
+    # beyond the crop edge)
+    assert float(flux_term(y, y + 0.1)) == pytest.approx(0.1, rel=0.1)
+    assert float(flux_term(y, shifted)) > 0
+    assert with_flux_term(LOSSES["mae"], 0.0) is LOSSES["mae"]
+    combined = with_flux_term(LOSSES["mae"], 2.0)
+    assert float(combined(y, y + 0.1)) == pytest.approx(float(mae(y, y + 0.1)) + 2 * float(flux_term(y, y + 0.1)), rel=1e-5)

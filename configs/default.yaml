@@ -109,6 +109,8 @@ model:
   output_activation: none  # none | sigmoid
   initializer: he_normal
   use_bias: false
+  residual: false          # true: the network predicts a correction that is added to its input (in effect it
+                           # estimates the noise); starts as the identity, so it cannot do worse than the input at first
 
 gan:                       # used when model.type is gan: conditional PatchGAN discriminator
   disc_filters: 64
@@ -136,6 +138,10 @@ train:
   preview_samples: 4
   loader_workers: 8
   resume: true
+  select_by: loss          # which epoch is kept (and when patience stops): loss = validation loss; flux = forced-
+                           # photometry flux scatter of the reconstruction on the validation set (ranking.groups weights)
+  flux_weight: 0.0         # > 0: adds this x the mean |blurred residual| at 1, 2 and 4 px to the loss, so moving or
+                           # losing light costs (linear scalings only)
 
 eval:
   split: test              # val for model selection, test for final numbers
@@ -167,10 +173,10 @@ ranking:                   # stage-1 ranking: weighted mean of per-measure ranks
     sparse: 3.0            # with these weights: sparse (deep extragalactic) fields first, but a setup
     crowded: 1.0           # that fails in crowded fields drops; the guard must hold in both groups
                            # (overall: all crops pooled, where crowded fields hold most sources)
-  weights:
-    flux_scatter: 1.0
-    flux_bias: 1.0
-    ssim: 1.0
+  weights:                 # measures: flux_scatter, flux_bias, radius_error, ellipticity_error (sources found
+    flux_scatter: 1.0      # by detection, matched to the deep image), forced_flux_scatter, forced_flux_bias,
+    flux_bias: 1.0         # forced_radius_error (every deep-image source in its own aperture), ssim; a measure
+    ssim: 1.0              # left out counts 0
     radius_error: 0.5
     ellipticity_error: 0.5
 
@@ -196,8 +202,8 @@ workflow:
   datasets:                # stage 2: every tuned setup trained on each dataset, tested on all
     train_on: [all, faber, momcheva]
     evaluate: [all:test, faber:test, momcheva:test]
-    siblings: [model.type] # each tuned setup also with the other values of these grid keys (the GAN twin of a
-                           # U-Net and vice versa), trained with the tuned setup's rate and epochs; [] = none
+    siblings:              # each tuned setup also with the other values of these keys (the GAN twin of a U-Net
+      model.type: [unet, gan]  # and vice versa), trained with the tuned setup's rate and epochs; {} = none
   final:                   # the final model (`astrounets denoise` uses it by default): of the stage-2 models
     train_on: all          # trained on this dataset (tuned setups and siblings), the best by the ranking rule
     select_on: all:val     # above on this target - validation, so the test numbers stay unbiased

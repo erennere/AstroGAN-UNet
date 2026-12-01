@@ -229,7 +229,8 @@ def test_choose_final_ranks_the_stage2_models_on_validation(tmp_path, monkeypatc
                    for g in ("overall", "sparse", "crowded")}
         ranking.update({f"guard_ok_{g}": True for g in ("overall", "sparse", "crowded")})
         ranking.update({f"n_samples_{g}": 10 for g in ("overall", "sparse", "crowded")})
-        wf.write_json(eval_dir(run_dir, dataset, split) / "summary.json", {"ranking": ranking})
+        wf.write_json(eval_dir(run_dir, dataset, split) / "summary.json",
+                      {"ranking": ranking, "eval_version": evaluation.EVAL_VERSION})
         calls.append((run_cfg.dataset.name, dataset, split))
 
     calls = []
