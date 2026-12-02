@@ -302,6 +302,13 @@ class Config:
         return f"{self.model.type}_{attn}_{self.scaling.mode}_{self.train.loss}"
 
     @property
+    def run_label(self) -> str:
+        """run_name plus the training options that differ from their defaults (residual, flux term), for
+        tables and logs. Not part of the folder name, so runs keep their folders."""
+        extra = (["res"] if self.model.residual else []) + ([f"flux{self.train.flux_weight:g}"] if self.train.flux_weight else [])
+        return "_".join([self.run_name, *extra])
+
+    @property
     def run_hash(self) -> str:
         return identity_hash(self)
 

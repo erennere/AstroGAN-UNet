@@ -303,6 +303,10 @@ def test_study_2_varies_residual_flux_term_and_scaling_around_study_1s_best(tmp_
     assert len(runs) == 8 and {r.cfg.run_name.rsplit("_", 1)[0] for r in runs} == {"unet_attn_z_scale", "unet_attn_robust_z"}
     assert all(r.cfg.train.loss == "mae" and r.cfg.train.select_by == "flux" and r.cfg.train.epochs == 40 for r in runs)
     assert {(r.cfg.model.residual, r.cfg.train.flux_weight) for r in runs} == {(False, 0.0), (False, 1.0), (True, 0.0), (True, 1.0)}
+    # the folder names repeat (the options are in the hash); tables tell the runs apart by their label
+    assert {r.cfg.run_label for r in runs} == {f"unet_attn_{m}_mae{x}" for m in ("z_scale", "robust_z")
+                                               for x in ("", "_res", "_flux1", "_res_flux1")}
+    assert all(r.cfg.run_label == r.cfg.run_name for r in stage_runs(_study(tmp_path), "models")[0])  # study 1
     assert cfg.ranking.weights == {"forced_flux_scatter": 1.0, "forced_flux_bias": 1.0, "ssim": 1.0,
                                    "forced_radius_error": 0.5, "ellipticity_error": 0.5}
     # stage 2: each tuned setup and its GAN sibling, with the same residual / flux term / scaling

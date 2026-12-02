@@ -461,7 +461,7 @@ def rank_models(cfg: Config) -> Path:
     rows = []
     for run in Plan(cfg).runs("models"):
         status = _marker(cfg, "models", run)["train"]["status"]
-        row = {"key": run.key, "setup": _setup_text(run.setup), "status": status}
+        row = {"key": run.key, "label": run.cfg.run_label, "setup": _setup_text(run.setup), "status": status}
         if status != "diverged":
             summary = _eval_summary(run, *run.targets[0])
             row.update(summary["ranking"])
@@ -549,7 +549,7 @@ def collect_results(cfg: Config) -> Path:
     rows = []
     for run in Plan(cfg).runs("datasets"):
         marker = _marker(cfg, "datasets", run)
-        base = {"setup": run.cfg.run_name, "train_on": run.cfg.dataset.name, "learning_rate": run.cfg.train.learning_rate,
+        base = {"setup": run.cfg.run_label, "train_on": run.cfg.dataset.name, "learning_rate": run.cfg.train.learning_rate,
                 "epochs": run.cfg.train.epochs, "status": marker["train"]["status"], "run": run.key}
         for dataset, split in run.targets:
             row = {**base, "test_on": f"{dataset}:{split}"}
@@ -581,7 +581,7 @@ def choose_final(cfg: Config) -> Path:
         if run.cfg.dataset.name != f.train_on:
             continue
         status = _marker(cfg, "datasets", run)["train"]["status"]
-        row = {"key": run.key, "setup": _setup_text(run.setup), "status": status}
+        row = {"key": run.key, "label": run.cfg.run_label, "setup": _setup_text(run.setup), "status": status}
         if status != "diverged":
             if not is_current(run.cfg.run_dir, dataset, split):
                 with run_lock(run.cfg.run_dir):
