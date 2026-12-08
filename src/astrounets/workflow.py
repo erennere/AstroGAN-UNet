@@ -595,11 +595,17 @@ def choose_final(cfg: Config) -> Path:
     table = rank_table(pd.DataFrame(rows), cfg.ranking.weights, cfg.ranking.guard, cfg.ranking.groups)
     _ranked_or_explain(table, final_path(cfg).parent / "ranking.csv", cfg, f"final-model (on {f.select_on})")
     best = table.iloc[0]
+    chosen_by = "ranking"
+    if f.run:
+        if f.run not in set(table["key"]):
+            raise RuntimeError(f"workflow.final.run: '{f.run}' is not a stage-2 run trained on '{f.train_on}'; "
+                               f"candidates: {', '.join(table['key'])}")
+        best, chosen_by = table[table["key"] == f.run].iloc[0], "workflow.final.run"
     out = write_json(final_path(cfg), {
         "run": best["key"], "setup": json.loads(best["setup"]), "train_on": f.train_on,
-        "selected_on": f"{dataset}:{split}", "score": float(best["score"]), "candidates": int(len(table)),
-        "ranked": int(table["rank"].notna().sum())})
-    log.info("final model: %s (score %.3f of %d candidates)", best["key"], best["score"], len(table))
+        "selected_on": f"{dataset}:{split}", "chosen_by": chosen_by, "ranking_best": table.iloc[0]["key"],
+        "score": float(best["score"]), "candidates": int(len(table)), "ranked": int(table["rank"].notna().sum())})
+    log.info("final model: %s (%s; score %.3f of %d candidates)", best["key"], chosen_by, best["score"], len(table))
     return out
 
 
@@ -609,6 +615,7 @@ def reevaluate(cfg: Config, stage: str, part: str | None = None) -> list[str]:
     evaluations are current are skipped. part 'i/n' takes every n-th run from the i-th (a SLURM array).
     Run without part on the datasets stage, it then redoes results.csv, the final choice and the report."""
     from astrounets.evaluate.run import eval_dir, evaluate, is_current
+    from astrounets.plots import plot_eval
     from astrounets.train import train_result
 
     runs = Plan(cfg).runs(stage)
@@ -627,7 +634,8 @@ def reevaluate(cfg: Config, stage: str, part: str | None = None) -> list[str]:
         for dataset, split in sorted(where):
             if not is_current(run_dir, dataset, split):
                 with run_lock(run_dir):
-                    evaluate(run.cfg, run_dir, dataset, split)
+                    out = evaluate(run.cfg, run_dir, dataset, split)
+                    plot_eval(out, run.cfg.plots.dpi)  # the figures of this evaluation, without the hexbins
                 done.append(f"{run.key} on {dataset}:{split}")
     log.info("re-evaluated %d evaluations of stage %s (part %d/%d)", len(done), stage, i, n)
     if stage == "datasets" and n == 1 and results_path(cfg).exists():

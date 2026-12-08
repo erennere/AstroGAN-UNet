@@ -39,3 +39,6 @@ workflow:
       train.flux_weight: [0.0, 1.0]
       scaling.mode: [z_scale, robust_z]
     evaluate: [own:val]
+  final:                   # chosen by hand (2026-12-04) instead of the ranking's robust_z model, which keeps
+    run: all/unet_attn_z_scale_mae-6e9b8060   # fluxes but hardly cleans (+3 dB PSNR): z_scale + residual + flux term
+                           # cleans like study 1 (+7 dB on faber:test) at ~5 % flux cost on deep fields

@@ -207,6 +207,8 @@ workflow:
   final:                   # the final model (`astrounets denoise` uses it by default): of the stage-2 models
     train_on: all          # trained on this dataset (tuned setups and siblings), the best by the ranking rule
     select_on: all:val     # above on this target - validation, so the test numbers stay unbiased
+    run: ""                # "" = that choice; or a stage-2 run key chosen by hand (<dataset>/<name>-<hash>),
+                           # which then becomes the final model (the ranking is still written for reference)
 
 # ---- denoise: a trained model on real images (`astrounets denoise IMAGE ...`) ---------------------
 # Images of any size are cut into overlapping tiles of the model's patch size, each scaled on its own

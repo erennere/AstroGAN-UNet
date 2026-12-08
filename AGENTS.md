@@ -23,6 +23,8 @@
 - Keep the noise, scaling and evaluation paths shared (`data/pairs.py`): training, validation,
   evaluation and plots must use the same functions. Evaluation and `astrounets denoise` reconstruct
   through the same `TrainedModel.reconstruct` (`infer.py`) and fill no-data pixels with `fill_no_data`.
+- `release.py` (`astrounets release`) only packs files the workflow wrote (final.json, results.csv, the
+  report, the final run folder) and writes the model card from them; it never trains or evaluates.
 - `infer.py` reads a model's config.yaml key by key, so trained models keep loading when the
   configuration gains fields; keep it that way.
 - Figures (`plots.py`, `report.py`) are drawn only from files the stages wrote; never compute a measure

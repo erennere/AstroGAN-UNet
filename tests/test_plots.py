@@ -34,6 +34,13 @@ def _fake_eval(path, rng, n_per_ratio=400, ratios=(2.0, 8.0, 32.0)):
     path.mkdir(parents=True)
     pd.DataFrame(samples).to_parquet(path / "samples.parquet")
     pd.concat(sources, ignore_index=True).to_parquet(path / "sources.parquet")
+    own = pd.concat(sources, ignore_index=True)[["sample_id", "mag_true", "matched_rec", "matched_noisy"]]
+    own.to_parquet(path / "sources_own.parquet")
+    frame = pd.DataFrame(samples)
+    n = own.groupby("sample_id").size().reindex(frame["sample_id"]).fillna(0).to_numpy()
+    frame = frame.assign(n_true_own=n, tp_own_rec=n * 0.8, n_own_rec=n * 0.9, tp_own_noisy=n * 0.7, n_own_noisy=n * 0.75,
+                         sigma_own_deep=0.5, sigma_own_noisy=1.0, sigma_own_rec=0.6)
+    frame.to_parquet(path / "samples.parquet")
     (path / "summary.json").write_text(json.dumps({"overall": {}}))
     return path
 
@@ -42,7 +49,7 @@ def test_every_figure_is_drawn_for_both_groups_and_subsets(tmp_path):
     eval_dir = _fake_eval(tmp_path / "eval" / "all_test", np.random.default_rng(0))
     written = plot_eval(eval_dir, dpi=30, detailed=True)
     names = {p.relative_to(eval_dir / "plots").as_posix() for p in written}
-    assert {"completeness.png", "dmag_vs_mag.png", "by_ratio.png"} <= names
+    assert {"completeness.png", "completeness_own.png", "dmag_vs_mag.png", "by_ratio.png"} <= names
     per_folder = len(QUANTITIES) * len(SETS)  # 6 quantities x 3 source sets = the 18 thesis figures
     for group in ("overall", "sparse", "crowded"):
         for subset in ("all", "bright"):

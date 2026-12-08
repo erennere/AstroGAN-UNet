@@ -20,14 +20,15 @@ from astrounets.data.dataset import load_crops
 from astrounets.data.fits_io import CropStore
 from astrounets.data.noise import noisy_sigma
 from astrounets.data.pairs import eval_table, noisy_pair
-from astrounets.evaluate.metrics import compare, summary
+from astrounets.evaluate.metrics import compare, compare_own, summary
 from astrounets.files import atomic, write_json, write_parquet
 
 log = logging.getLogger(__name__)
 
 # Raised whenever the evaluation measures something new, so that older evaluations are redone
-# (2: forced photometry of every deep-image source in its own aperture).
-EVAL_VERSION = 2
+# (2: forced photometry of every deep-image source in its own aperture; 3: each image also searched at its
+# own noise level against the deep image's sources at its own noise, sources_own.parquet).
+EVAL_VERSION = 3
 
 
 def example_ids(table: pd.DataFrame, n: int) -> set:
@@ -76,7 +77,7 @@ def evaluate(cfg: Config, run_dir: Path | None = None, dataset: str | None = Non
     table = eval_table(crops, cfg, split, cfg.dataset_dir(dataset))
     store = CropStore(cfg.mast_dir, cfg.dataset.hdu, cfg.dataset.weight_hdu)
     e = cfg.eval
-    samples, sources = [], []
+    samples, sources, own_sources = [], [], []
     examples = {"noisy": [], "rec": [], "clean": [], "ratio": [], "crowded": [], "sample_id": []}
     keep = example_ids(table, e.n_examples)
     records = table.to_dict("records")
@@ -91,11 +92,12 @@ def evaluate(cfg: Config, run_dir: Path | None = None, dataset: str | None = Non
             rec[hole] = clean[hole]  # no-data pixels: the same flat background in all three images
             threshold = e.detect_nsigma * noisy_sigma(row["sigma"], row["ratio"])
             sample, src = compare(clean, noisy, rec, threshold, e, row["photflam"], row["photplam"])
+            own_sample, own_src = compare_own(clean, noisy, rec, ~hole, e, row["photflam"], row["photplam"])
             ids = {"sample_id": row["sample_id"], "crop_id": row["crop_id"], "image_id": row["image_id"], "ratio": row["ratio"]}
             samples.append({**ids, "sigma": row["sigma"], "crowded": bool(row.get("crowded", False)),
-                            "threshold": threshold, **sample})
-            src = src.assign(**ids)
-            sources.append(src)
+                            "threshold": threshold, **sample, **own_sample})
+            sources.append(src.assign(**ids))
+            own_sources.append(own_src.assign(**ids))
             if row["sample_id"] in keep:
                 for key, value in (("noisy", noisy), ("rec", rec), ("clean", clean), ("ratio", row["ratio"]),
                                    ("crowded", bool(row.get("crowded", False))), ("sample_id", row["sample_id"])):
@@ -106,12 +108,14 @@ def evaluate(cfg: Config, run_dir: Path | None = None, dataset: str | None = Non
     out = eval_dir(run_dir, dataset, split)
     write_parquet(samples_df, out / "samples.parquet")
     write_parquet(sources_df, out / "sources.parquet")
+    own_df = pd.concat(own_sources, ignore_index=True) if own_sources else pd.DataFrame()
+    write_parquet(own_df, out / "sources_own.parquet")
     with atomic(out / "examples.npz") as tmp:
         images = {k: np.stack(examples[k]) if examples[k] else np.zeros((0, ps, ps), np.float32)
                   for k in ("noisy", "rec", "clean")}
         labels = {k: np.asarray(examples[k]) for k in ("ratio", "crowded", "sample_id")}
         np.savez_compressed(tmp, **images, **labels)
-    result = summary(samples_df, sources_df, e.mag_bins)
+    result = summary(samples_df, sources_df, e.mag_bins, own_df)
     best_info = json.loads((run_dir / "checkpoints" / "best.json").read_text(encoding="utf-8"))
     result.update({"run": run_dir.name, "dataset": dataset, "split": split, "checkpoint_epoch": best_info["epoch"],
                    "eval_version": EVAL_VERSION})

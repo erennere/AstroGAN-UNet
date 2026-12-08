@@ -1,0 +1,189 @@
+"""`astrounets release`: the study's final model and report as files for a GitHub release.
+
+release/<tag>/
+  astrounets-<tag>-model.zip   the final model (workflow.final: final.json): best.keras, config.yaml,
+                               best.json, train.json, history.csv, MODEL_CARD.md and test_results.csv.
+                               Unzip it and give the folder to `astrounets denoise --model`.
+  astrounets-<tag>-report.zip  the study report (figures, tables, index.txt) without the other models, and
+                               the final model's evaluation figures (final_model_figures/<test set>/)
+  RELEASE_NOTES.md             the text for the release page (the model card plus the file list)
+  SHA256SUMS                   checksums of the two zip files
+
+Everything is taken from files the workflow wrote; nothing is trained or evaluated here.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pandas as pd
+import yaml
+
+from astrounets.config import Config
+from astrounets.files import atomic, write_text
+from astrounets.workflow import final_path, report_index, results_path
+
+log = logging.getLogger(__name__)
+
+MODEL_FILES = ("checkpoints/best.keras", "checkpoints/best.json", "config.yaml", "train.json", "history.csv")
+
+
+def _commit(folder: Path) -> str:
+    try:
+        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=folder, capture_output=True, text=True,
+                              timeout=20).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _value(row: pd.Series, key: str) -> float:
+    try:
+        return float(row.get(key, float("nan")))
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _fmt(x: float, spec: str) -> str:
+    return "–" if pd.isna(x) else format(x, spec)
+
+
+def results_table(rows: pd.DataFrame) -> list[str]:
+    """Markdown table of the final model on each test set, against the noisy input."""
+    lines = ["| test set | flux error vs noisy input | PSNR gain [dB] | SSIM (noisy) | completeness (noisy) | "
+             "purity (noisy) | completeness at own noise (noisy) | purity at own noise (noisy) |",
+             "|---|---|---|---|---|---|---|---|"]
+    for _, r in rows.iterrows():
+        flux = _value(r, "forced_flux_scatter_rec") / _value(r, "forced_flux_scatter_noisy")
+        lines.append(
+            f"| {r['test_on']} | {_fmt(flux, '.2f')}× ({_fmt(_value(r, 'forced_flux_scatter_rec'), '.3f')} vs "
+            f"{_fmt(_value(r, 'forced_flux_scatter_noisy'), '.3f')} mag) | "
+            f"{_fmt(_value(r, 'psnr_rec') - _value(r, 'psnr_noisy'), '+.1f')} | "
+            f"{_fmt(_value(r, 'ssim_rec'), '.3f')} ({_fmt(_value(r, 'ssim_noisy'), '.3f')}) | "
+            f"{_fmt(_value(r, 'completeness_rec'), '.3f')} ({_fmt(_value(r, 'completeness_noisy'), '.3f')}) | "
+            f"{_fmt(_value(r, 'purity_rec'), '.3f')} ({_fmt(_value(r, 'purity_noisy'), '.3f')}) | "
+            f"{_fmt(_value(r, 'completeness_own_rec'), '.3f')} ({_fmt(_value(r, 'completeness_own_noisy'), '.3f')}) | "
+            f"{_fmt(_value(r, 'purity_own_rec'), '.3f')} ({_fmt(_value(r, 'purity_own_noisy'), '.3f')}) |")
+    return lines
+
+
+def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, rows: pd.DataFrame, commit: str) -> str:
+    m, s, t, n = run_cfg["model"], run_cfg["scaling"], run_cfg["train"], run_cfg["noise"]
+    data = {}
+    summary = cfg.dataset_dir(final["train_on"]) / "summary.json"
+    if summary.exists():
+        data = json.loads(summary.read_text(encoding="utf-8"))
+    flux_term = f" + {t.get('flux_weight', 0):g} x flux term (Gaussian-blurred residual, 1/2/4 px)" if t.get("flux_weight") else ""
+    lines = [
+        f"# astrounets {tag}: denoiser for HST WFC3/IR F160W images", "",
+        f"Model `{final['run']}` from the study in `{cfg.paths.runs}/` "
+        f"({'chosen by hand: workflow.final.run' if final.get('chosen_by') == 'workflow.final.run' else 'the best by the ranking rule'}"
+        f" on {final['selected_on']}). Repository commit {commit}.", "",
+        "## What it is", "",
+        f"- {'U-Net' if m['type'] == 'unet' else 'GAN (U-Net generator, conditional PatchGAN)'}, depth {m['depth']}, "
+        f"{m['filters']} filters, {'attention gates, ' if m.get('attention') else ''}"
+        f"{'residual output (the network adds a correction to its input)' if m.get('residual') else 'direct output'}; "
+        f"{run_cfg['dataset']['patch_size']} px tiles.",
+        f"- Each tile scaled on its own ({s['mode']}, fitted on the noisy input and inverted afterwards); "
+        f"loss {t['loss']}{flux_term}.",
+        f"- Trained on dataset `{final['train_on']}`"
+        + (f": {data.get('images_used')} F160W drizzled images, {data.get('crops_per_split', {}).get('train')} training crops "
+           f"of {data.get('patch_size')} px from sky tiles kept apart from the validation and test tiles" if data else "")
+        + ". Shorter exposures are simulated by adding Gaussian noise: exposure ratios "
+          f"{n['ratio_min']:g}–{n['ratio_max']:g}, at least {n['min_new_exposure']:g} s left.",
+        f"- Learning rate {t['learning_rate']:g}, {train.get('epochs')} epochs; kept checkpoint: epoch "
+        f"{train.get('best_epoch')}, chosen by {train.get('selected_by', 'validation loss')}"
+        + (" (forced-photometry flux scatter of the validation sources)" if train.get("selected_by") == "flux" else "") + ".",
+        "", "## Results on the test sets", "",
+        "Test images were used neither in training nor in choosing the model. Each test crop is compared with "
+        "the same crop as a simulated shorter exposure (the noisy input). Flux error: robust scatter of "
+        "(measured − true) magnitude of every deep-image source measured in its own aperture, model divided by "
+        "noisy input (below 1 = better than the noisy input). Completeness and purity: detection with the noisy "
+        "input's threshold; \"at own noise\": each image searched at its own noise level against the deep "
+        "image's sources at its own noise.", "",
+        *results_table(rows), "",
+        "## Use", "",
+        "```",
+        f"astrounets denoise image_drz.fits --model astrounets-{tag}-model/ --out denoised/",
+        "```", "",
+        "Input: F160W drizzled images in e-/s (or electrons with EXPTIME), 0.128\"/pixel; other filters, "
+        "instruments or pixel scales are processed with a warning. Output: a copy of the FITS file with the "
+        "reconstruction in SCI and a comparison figure. No-data pixels keep their values.", "",
+        "## Limitations", "",
+        "- Trained on simulated shorter exposures: white Gaussian noise added to drizzled images. Real short "
+        "exposures have spatially correlated noise, and the photon noise of the sources themselves is not simulated.",
+        "- Photometry: see the flux error above; crowded fields (the `all` test set holds most crowded crops) "
+        "lose more accuracy than deep extragalactic fields.",
+        "- At the noisy input's detection threshold it finds slightly fewer of the faintest sources (completeness "
+        "above).",
+        "- Bad pixels and cosmic-ray residuals in the input are kept and stand out once the noise is removed.",
+        "- F160W only.",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _zip(path: Path, members: list[tuple[Path, str]]) -> Path:
+    with atomic(path) as tmp:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for src, name in members:
+                z.write(src, name)
+    return path
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def make_release(cfg: Config, tag: str, out: str | Path | None = None) -> Path:
+    if not final_path(cfg).exists():
+        raise FileNotFoundError(f"{final_path(cfg)} not found: the study has no final model yet")
+    if not report_index(cfg).exists():
+        raise FileNotFoundError(f"{report_index(cfg)} not found: run `astrounets report` first")
+    final = json.loads(final_path(cfg).read_text(encoding="utf-8"))
+    run_dir = cfg.runs_dir / final["run"]
+    if not (run_dir / "checkpoints" / "best.keras").exists():
+        raise FileNotFoundError(f"{run_dir} holds no trained model")
+    out = Path(out) if out else Path("release") / tag
+    out.mkdir(parents=True, exist_ok=True)
+    run_cfg = yaml.safe_load((run_dir / "config.yaml").read_text(encoding="utf-8"))
+    train = json.loads((run_dir / "train.json").read_text(encoding="utf-8")) if (run_dir / "train.json").exists() else {}
+    results = pd.read_csv(results_path(cfg)) if results_path(cfg).exists() else pd.DataFrame(columns=["run", "test_on"])
+    rows = results[results["run"] == final["run"]]
+    commit = _commit(Path.cwd())
+    card = model_card(cfg, tag, final, run_cfg, train, rows, commit)
+
+    name = f"astrounets-{tag}-model"
+    write_text(out / "MODEL_CARD.md", card)
+    with atomic(out / "test_results.csv") as tmp:
+        rows.to_csv(tmp, index=False)
+    members = [(run_dir / f, f"{name}/{Path(f).name}") for f in MODEL_FILES if (run_dir / f).exists()]
+    members += [(out / "MODEL_CARD.md", f"{name}/MODEL_CARD.md"), (out / "test_results.csv", f"{name}/test_results.csv")]
+    model_zip = _zip(out / f"{name}.zip", members)
+
+    report = report_index(cfg).parent
+    rname = f"astrounets-{tag}-report"
+    members = [(p, f"{rname}/{p.relative_to(report).as_posix()}") for p in sorted(report.rglob("*"))
+               if p.is_file() and "models" not in p.relative_to(report).parts]
+    for plots in sorted((run_dir / "eval").glob("*/plots")):
+        members += [(p, f"{rname}/final_model_figures/{plots.parent.name}/{p.relative_to(plots).as_posix()}")
+                    for p in sorted(plots.rglob("*.png"))]
+    report_zip = _zip(out / f"{rname}.zip", members)
+
+    sums = "".join(f"{_sha256(p)}  {p.name}\n" for p in (model_zip, report_zip))
+    write_text(out / "SHA256SUMS", sums)
+    notes = card + "\n## Files\n\n" + "\n".join([
+        f"- `{model_zip.name}`: the model ({model_zip.stat().st_size / 1e6:.0f} MB); unzip and pass the folder to "
+        "`astrounets denoise --model`.",
+        f"- `{report_zip.name}`: the study report (ranking, tuning, results figures and tables) and the evaluation "
+        "figures of this model.",
+        "- `SHA256SUMS`: checksums."]) + "\n"
+    write_text(out / "RELEASE_NOTES.md", notes)
+    log.info("release %s written to %s", tag, out)
+    return out

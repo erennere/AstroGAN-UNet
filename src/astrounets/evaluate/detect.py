@@ -22,6 +22,39 @@ def background(image: np.ndarray, e: Eval) -> np.ndarray | None:
         return None
 
 
+SKY_SMOOTH_FWHM = 2.0   # source mask for sky_sigma: the 2-px smoothed image ...
+SKY_MASK_NSIGMA = 2.0   # ... this many sigma above the background ...
+SKY_MASK_GROW = 5       # ... grown by this many pixels (as the dataset stage masks sources)
+SKY_MIN_PIXELS = 200    # fewer sky pixels left: the spread of all valid pixels is used
+
+
+def sky_sigma(image: np.ndarray, back: np.ndarray, valid: np.ndarray | None = None) -> float:
+    """Pixel noise of an image measured from the image alone: the robust spread (1.4826 x MAD) of
+    image - background over valid pixels outside sources. Sources are pixels whose 2-px smoothed value
+    is SKY_MASK_NSIGMA x the smoothed noise above the background, grown by SKY_MASK_GROW pixels; two
+    passes. The same estimator for the deep image, the noisy input and the reconstruction, so that each
+    can be searched at its own noise level (for a reconstruction nothing else is known)."""
+    from scipy.ndimage import binary_dilation, gaussian_filter
+
+    d = np.asarray(image, float) - back
+    use = np.isfinite(d) if valid is None else (np.asarray(valid, bool) & np.isfinite(d))
+    if use.sum() < SKY_MIN_PIXELS:
+        return float("nan")
+
+    def spread(values):
+        return 1.4826 * float(np.median(np.abs(values - np.median(values))))
+
+    smooth = gaussian_filter(np.where(use, d, 0.0), SKY_SMOOTH_FWHM / 2.3548)
+    sky = use
+    yy, xx = np.mgrid[-SKY_MASK_GROW:SKY_MASK_GROW + 1, -SKY_MASK_GROW:SKY_MASK_GROW + 1]
+    disk = xx ** 2 + yy ** 2 <= SKY_MASK_GROW ** 2
+    for _ in range(2):
+        level = spread(smooth[sky]) if sky.sum() >= SKY_MIN_PIXELS else spread(smooth[use])
+        sources = binary_dilation(smooth > SKY_MASK_NSIGMA * level, structure=disk)
+        sky = use & ~sources
+    return spread(d[sky]) if sky.sum() >= SKY_MIN_PIXELS else spread(d[use])
+
+
 def measure(image: np.ndarray, threshold: float, e: Eval, back: np.ndarray | None = None) -> pd.DataFrame:
     """Detect sources above `threshold` (e-/s per pixel, absolute) after subtracting a background.
 

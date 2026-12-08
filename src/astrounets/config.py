@@ -236,6 +236,7 @@ class DatasetsStage:
 class FinalStage:
     train_on: str
     select_on: str
+    run: str  # "" = the best by the ranking rule; else this stage-2 run (<dataset>/<name>-<hash>), chosen by hand
 
 
 @dataclass(frozen=True)
@@ -690,6 +691,8 @@ def _validate_workflow(cfg: Config, need) -> None:
     need(bool(w.datasets.evaluate), "workflow.datasets.evaluate needs at least one target")
     need(all(isinstance(v, list) and len(v) >= 2 for v in w.datasets.siblings.values()),
          "workflow.datasets.siblings: each key maps to a list of at least two values, e.g. {model.type: [unet, gan]}")
+    need(w.final.run == "" or len(w.final.run.split("/")) == 2,
+         f"workflow.final.run: '{w.final.run}' must be empty or a stage-2 run key <dataset>/<name>-<hash>")
     need(w.final.train_on in w.datasets.train_on,
          f"workflow.final.train_on: '{w.final.train_on}' must be one of workflow.datasets.train_on {w.datasets.train_on}")
     dataset, sep, split = w.final.select_on.partition(":")

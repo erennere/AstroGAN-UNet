@@ -35,6 +35,10 @@ MEASURES = {  # summary key (per group) -> (label, transform)
     "flux_bias": ("|flux bias| [mag]", lambda g: abs(g["flux_bias_rec"])),
     "completeness_gain": ("completeness gain (reconstruction − noisy)", lambda g: g["completeness_rec"] - g["completeness_noisy"]),
     "ssim": ("SSIM", lambda g: g["ssim_rec"]),
+    "completeness_own_gain": ("completeness gain, each image at its own noise (reconstruction − noisy)",
+                              lambda g: g.get("completeness_own_rec", np.nan) - g.get("completeness_own_noisy", np.nan)),
+    "purity_own_gain": ("purity gain, each image at its own noise (reconstruction − noisy)",
+                        lambda g: g.get("purity_own_rec", np.nan) - g.get("purity_own_noisy", np.nan)),
 }
 
 
@@ -188,8 +192,10 @@ def make_report(cfg: Config) -> Path:
     final = []
     if final_path(cfg).exists():
         chosen = json.loads(final_path(cfg).read_text(encoding="utf-8"))
-        final = [f"  models/{chosen['run']}  (best of {chosen['candidates']} on {chosen['selected_on']}, "
-                 f"score {chosen['score']:.3f}; tables/final_ranking.csv)"]
+        how = (f"chosen by hand (workflow.final.run); the ranking's best on {chosen['selected_on']}: "
+               f"{chosen.get('ranking_best')}" if chosen.get("chosen_by") == "workflow.final.run"
+               else f"best of {chosen['candidates']} on {chosen['selected_on']}, score {chosen['score']:.3f}")
+        final = [f"  models/{chosen['run']}  ({how}; tables/final_ranking.csv)"]
     figures = [p for p in [plot_ranking(cfg, out), plot_tuning(cfg, out)] if p]
     models = []
     if results_path(cfg).exists():

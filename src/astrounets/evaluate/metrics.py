@@ -6,7 +6,7 @@ import pandas as pd
 from scipy.ndimage import gaussian_filter
 
 from astrounets.config import Eval
-from astrounets.evaluate.detect import background, forced, measure
+from astrounets.evaluate.detect import background, forced, measure, sky_sigma
 from astrounets.evaluate.match import match
 
 JY_PER_FLAM_A2 = 1e23 / 2.99792458e18  # f_nu[Jy] = f_lambda * lambda^2 * this
@@ -81,6 +81,37 @@ def compare(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, threshold: fl
     return sample, sources
 
 
+def compare_own(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, valid: np.ndarray, e: Eval,
+                photflam: float, photplam: float) -> tuple[dict, pd.DataFrame]:
+    """Detection at each image's own noise level: the deep image, the noisy input and the reconstruction
+    are each searched at eval.detect_nsigma x their own sky noise (sky_sigma), as one would search them
+    without knowing the others. The deep image's sources at its own (low) noise are the truth, so a
+    reconstruction can show sources the noisy input misses, and every detection it makes that is not in
+    the deep image counts against its purity. One background (from the deep image) for all three."""
+    back = background(clean, e)
+    sample = {}
+    images = {"deep": clean, "noisy": noisy, "rec": rec}
+    for name, image in images.items():
+        sample[f"sigma_own_{name}"] = sky_sigma(image, back, valid) if back is not None else float("nan")
+    if back is None or not np.isfinite(sample["sigma_own_deep"]):
+        sample.update({"n_true_own": 0, **{f"{k}_own_{kind}": 0 for k in ("n", "tp") for kind in ("rec", "noisy")}})
+        return sample, pd.DataFrame(columns=["x", "y", "flux_true", "mag_true", "matched_rec", "matched_noisy"])
+    true = measure(clean, e.detect_nsigma * sample["sigma_own_deep"], e, back)
+    sources = pd.DataFrame({"x": true["x"].to_numpy(float), "y": true["y"].to_numpy(float),
+                            "flux_true": true["flux"].to_numpy(float)})
+    sources["mag_true"] = ab_mag(sources["flux_true"], photflam, photplam)
+    sample["n_true_own"] = len(true)
+    for kind in ("rec", "noisy"):
+        sigma = sample[f"sigma_own_{kind}"]
+        cat = measure(images[kind], e.detect_nsigma * sigma, e, back) if np.isfinite(sigma) else pd.DataFrame(columns=["x", "y"])
+        i_true, _ = match(true[["x", "y"]].to_numpy(), cat[["x", "y"]].to_numpy(), e.match_radius)
+        matched = np.zeros(len(sources), bool)
+        matched[i_true] = True
+        sources[f"matched_{kind}"] = matched
+        sample[f"n_own_{kind}"], sample[f"tp_own_{kind}"] = len(cat), len(i_true)
+    return sample, sources
+
+
 MIN_SOURCES = 10  # fewer measured sources give no bias or scatter (one source has scatter 0)
 
 
@@ -109,6 +140,7 @@ def summarise(samples: pd.DataFrame, sources: pd.DataFrame) -> dict:
             psnr = 10 * np.log10(samples["range"].to_numpy(float) ** 2 / samples[f"mse_{kind}"].to_numpy(float))
         psnr = psnr[np.isfinite(psnr)]
         out.update(_forced_measures(sources, kind))
+        out.update(_own_measures(samples, kind))
         out.update({
             f"completeness_{kind}": float(tp / n_true) if n_true else float("nan"),
             f"purity_{kind}": float(tp / n_found) if n_found else float("nan"),
@@ -120,6 +152,20 @@ def summarise(samples: pd.DataFrame, sources: pd.DataFrame) -> dict:
             f"psnr_{kind}": float(np.median(psnr)) if psnr.size else float("nan"),
         })
     return out
+
+
+def _own_measures(samples: pd.DataFrame, kind: str) -> dict:
+    """Detection at each image's own noise level (compare_own): completeness against the deep image's
+    sources at its own noise, purity, and the median noise of the image relative to the noisy input."""
+    if f"tp_own_{kind}" not in samples or len(samples) == 0:
+        return {f"{k}_own_{kind}": float("nan") for k in ("completeness", "purity", "sigma_ratio")}
+    tp, n_true, n_found = samples[f"tp_own_{kind}"].sum(), samples["n_true_own"].sum(), samples[f"n_own_{kind}"].sum()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = (samples[f"sigma_own_{kind}"] / samples["sigma_own_noisy"]).to_numpy(float)
+    ratio = ratio[np.isfinite(ratio)]
+    return {f"completeness_own_{kind}": float(tp / n_true) if n_true else float("nan"),
+            f"purity_own_{kind}": float(tp / n_found) if n_found else float("nan"),
+            f"sigma_ratio_own_{kind}": float(np.median(ratio)) if ratio.size else float("nan")}
 
 
 def _forced_measures(sources: pd.DataFrame, kind: str) -> dict:
@@ -143,7 +189,8 @@ def crop_groups(samples: pd.DataFrame) -> dict[str, np.ndarray]:
     return {name: mask for name, mask in groups.items() if name == "overall" or mask.any()}
 
 
-def summary(samples: pd.DataFrame, sources: pd.DataFrame, mag_bins: list[float]) -> dict:
+def summary(samples: pd.DataFrame, sources: pd.DataFrame, mag_bins: list[float],
+            own: pd.DataFrame | None = None) -> dict:
     groups = {}
     for name, mask in crop_groups(samples).items():
         part = samples[mask]
@@ -163,6 +210,11 @@ def summary(samples: pd.DataFrame, sources: pd.DataFrame, mag_bins: list[float])
             if f"dmag_forced_{kind}" in sources:
                 row[f"forced_flux_bias_{kind}"], row[f"forced_flux_scatter_{kind}"] = _robust(
                     sources.loc[sel, f"dmag_forced_{kind}"].to_numpy(float))
+        if own is not None and len(own):
+            sel_own = (own["mag_true"] >= lo) & (own["mag_true"] < hi)
+            row["n_own"] = int(sel_own.sum())
+            for kind in ("rec", "noisy"):
+                row[f"completeness_own_{kind}"] = float(own.loc[sel_own, f"matched_{kind}"].mean()) if sel_own.any() else float("nan")
         per_mag.append(row)
     # ranking measures per group: <measure>_<group>, guard_ok_<group>, n_samples_<group>; beats_noisy_<group>:
     # forced flux scatter of the reconstruction at most that of the noisy input (reported, not a filter)

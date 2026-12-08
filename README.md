@@ -85,6 +85,7 @@ Defined in the `workflow:` block of `configs/default.yaml`:
    trained on `all` (`workflow.final.train_on`), tuned setups and siblings, the best by the ranking rule on
    the validation split (`workflow.final.select_on`; evaluated there first if needed), so the test
    numbers of the chosen model stay unbiased. `runs/_workflow/final/final.json` and `ranking.csv`.
+   `workflow.final.run` names a stage-2 run chosen by hand instead; the ranking is still written.
 
 **Study 2** (`configs/v2.yaml`, results in `runs_v2/`, data shared): study 1 found that its models make
 images look cleaner (SSIM, PSNR) but measure fluxes, sizes and source counts worse than the noisy input
@@ -95,6 +96,10 @@ reconstructions measure the validation sources best (`train.select_by: flux`), r
 and the ranking uses forced photometry (see *Method*). Stage 1 is the 8 combinations; tuning and stage 2 as
 above, the siblings being GANs with the same residual, flux term and scaling.
 `sbatch workflow/helix/run.sbatch configs/v2.yaml`; `astrounets status -c configs/v2.yaml`.
+Result (December 2026): residual learning removes most of the photometric damage. The ranking's best
+(robust_z) keeps fluxes as well as the noisy input but hardly cleans; the released model,
+`all/unet_attn_z_scale_mae-6e9b8060` (z_scale, residual, flux term; `workflow.final.run`), cleans as much as
+study 1's (+7 dB PSNR on FABER test images) at about 5 % flux cost on deep fields instead of 25 %.
 
 ## Using a trained model on real images
 
@@ -139,6 +144,22 @@ model = TrainedModel.load("runs/_workflow/report/models/all/<run>")
 rec = model.denoise(image, weight)           # 2-D arrays in e-/s; any size
 ```
 
+## Release
+
+`astrounets release -c configs/v2.yaml --tag v2.0.0` writes `release/v2.0.0/`: the final model as a zip
+(weights, config, model card and its test results; unzip it and give the folder to `astrounets denoise
+--model`), the study report as a zip (without the other models, with the final model's evaluation
+figures), `RELEASE_NOTES.md` and `SHA256SUMS`. It only packs files the workflow wrote. On Helix:
+
+```
+sbatch -p cpu-single -t 30 --mem=8gb --wrap ".venv/bin/astrounets release -c configs/v2.yaml --tag v2.0.0"
+gh release create v2.0.0 --target cleanup --title "astrounets v2.0.0" \
+    --notes-file release/v2.0.0/RELEASE_NOTES.md release/v2.0.0/*.zip release/v2.0.0/SHA256SUMS
+```
+
+`gh` needs to be logged in to GitHub (`gh auth login`); the same can be done on the GitHub release page by
+pasting RELEASE_NOTES.md and uploading the three files.
+
 ## Checks
 
 ```
@@ -163,6 +184,7 @@ data/mast/originals/          downloaded *_drz.fits
 data/<dataset>/crops.parquet  every usable 256 px crop: position, split, exposure, pixel sigma, crowded
 data/<dataset>/eval_<split>.parquet   frozen evaluation inputs (crop, exposure ratio, noise seed)
 denoised/<image>_rec.fits, <image>_compare.png    astrounets denoise
+release/<tag>/                model zip, report zip, RELEASE_NOTES.md, SHA256SUMS   astrounets release
 runs/<dataset>/<model>_<attn>_<scaling>_<loss>-<hash8>/      (study 2: runs_v2/...)
     config.yaml  history.csv  train.json  checkpoints/best.keras  previews/  plots/
     eval/<dataset>_<split>/   summary.json  samples.parquet  sources.parquet  plots/
@@ -185,6 +207,8 @@ always shown separately, and the reconstruction always next to the noisy input o
 - **Per evaluation** (`eval/<dataset>_<split>/plots/`):
   - `examples.png`: noisy | reconstruction | deep image, crops of both groups at low to high ratios;
   - `completeness.png`: completeness against true AB magnitude;
+  - `completeness_own.png`: the same with each image searched at its own noise level (purity and noise in
+    the legend);
   - `dmag_vs_mag.png`: measured − true magnitude against true magnitude;
   - `dmag_forced_vs_mag.png`: the same for forced photometry (every deep-image source, measured in its
     deep-image aperture);
@@ -286,6 +310,13 @@ the same model.
   scatter and bias (`forced_flux_scatter`, `forced_flux_bias`) and the half-light radius error
   (`forced_radius_error`) then rest on the same sources for every model and are not changed by sources a
   model loses or merges; completeness and purity report those separately.
+  **Detection at each image's own noise** (since `EVAL_VERSION` 3): the fixed threshold above is set by the
+  noisy input, so it cannot show whether a cleaner image reveals fainter sources. In addition, the deep
+  image, the noisy input and the reconstruction are each searched at `eval.detect_nsigma` x their own sky
+  noise, measured from the image alone (robust spread outside sources), as one would search an image
+  without the others. Truth is the deep image at its own (low) noise; `completeness_own_*`, `purity_own_*`
+  and `sigma_ratio_own_*` (noise relative to the noisy input) are in the summaries,
+  `sources_own.parquet` holds the matches.
   PSNR is computed per crop (with that crop's deep-image range) and reported as the median over crops;
   until November 2026 it came from the mean error over all crops, where a few bright crops dominated.
 - **Ranking** (stage 1): weighted mean of the ranks in flux scatter, |flux bias|, SSIM, radius error and

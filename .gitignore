@@ -2,9 +2,14 @@
 /.tools/
 /setup-*.log
 /workflow-*.log
+/reevaluate-*.log
+/denoise-*.log
 /.vscode/
 /data/
 /runs/
+/runs_*/
+/release/
+/denoised/
 /smoke/
 /pilot/
 __pycache__/

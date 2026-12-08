@@ -148,6 +148,11 @@ def test_evaluate_identity_model_equals_noisy_input(mock_data):
     samples = pd.read_parquet(out / "samples.parquet")
     assert len(samples) == len(eval_table(load_crops(mock_data), mock_data, "test", mock_data.dataset_dir()))
     assert {"dmag_rec", "matched_noisy", "mag_true"} <= set(pd.read_parquet(out / "sources.parquet").columns)
+    own = pd.read_parquet(out / "sources_own.parquet")   # each image at its own noise: identical for the identity
+    assert len(own) and (own["matched_rec"] == own["matched_noisy"]).all()
+    for o in result["groups"].values():
+        assert o["completeness_own_rec"] == o["completeness_own_noisy"] and o["purity_own_rec"] == o["purity_own_noisy"]
+        assert o["sigma_ratio_own_rec"] == pytest.approx(1.0)
 
 
 def test_psnr_is_the_median_over_crops():
@@ -223,3 +228,37 @@ def test_flux_bias_and_scatter_need_enough_sources():
     assert all(np.isnan(_robust(values)))
     bias, scatter = _robust(np.r_[values, 0.0])
     assert bias == pytest.approx(0.0, abs=1e-12) and 0 < scatter < 0.2
+
+
+def test_sky_sigma_measures_the_noise_around_sources_and_ignores_no_data(cfg):
+    from astrounets.evaluate.detect import background, sky_sigma
+
+    rng = np.random.default_rng(3)
+    clean, _, _ = make_image(rng, 160, 2500.0, n_sources=10, border=False)
+    noisy = clean + rng.normal(0, 0.02, clean.shape)
+    valid = np.ones(clean.shape, bool)
+    noisy[:40, :40], valid[:40, :40] = np.median(noisy), False   # a flat no-data patch, as the evaluation fills it
+    sigma = sky_sigma(noisy, background(noisy, cfg.eval), valid)
+    deep = sky_sigma(clean, background(clean, cfg.eval))
+    assert np.sqrt(deep ** 2 + 0.02 ** 2) == pytest.approx(sigma, rel=0.08)
+
+
+def test_each_image_searched_at_its_own_noise(cfg):
+    """compare_own: a perfect reconstruction finds every deep-image source at the deep image's own noise
+    and nothing else; returning the noisy input scores exactly like the noisy input; a smoothed noisy
+    image has lower noise of its own, so it is searched deeper."""
+    from scipy.ndimage import gaussian_filter
+
+    from astrounets.evaluate.metrics import compare_own
+
+    rng = np.random.default_rng(5)
+    clean, sigma, _ = make_image(rng, 160, 2500.0, n_sources=12, border=False)
+    noisy = add_noise(clean, sigma, 16.0, rng)
+    valid = np.ones(clean.shape, bool)
+    perfect, src = compare_own(clean, noisy, clean.copy(), valid, cfg.eval, 1.9e-20, 15369.0)
+    assert perfect["n_true_own"] == len(src) > 0 and perfect["tp_own_rec"] == perfect["n_own_rec"] == perfect["n_true_own"]
+    assert perfect["sigma_own_noisy"] > 2 * perfect["sigma_own_deep"] and src["matched_rec"].all()
+    same, _ = compare_own(clean, noisy, noisy.copy(), valid, cfg.eval, 1.9e-20, 15369.0)
+    assert same["tp_own_rec"] == same["tp_own_noisy"] and same["n_own_rec"] == same["n_own_noisy"]
+    smooth, _ = compare_own(clean, noisy, gaussian_filter(noisy, 1.0), valid, cfg.eval, 1.9e-20, 15369.0)
+    assert smooth["sigma_own_rec"] < 0.6 * smooth["sigma_own_noisy"]

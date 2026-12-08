@@ -8,6 +8,7 @@ The whole study
 
 Using a trained model
   denoise    reconstruct real FITS images of any size (default: the study's final model)
+  release    the final model and the report as files for a GitHub release (--tag)
 
 Single steps (for checks and debugging)
   fetch      query MAST once, assign sky tiles and splits, download
@@ -84,6 +85,9 @@ def parser() -> argparse.ArgumentParser:
     _config_args(sub.add_parser("info", help="print the resolved config and run folder"))
     p = sub.add_parser("smoke", help="whole workflow on a synthetic sky")
     p.add_argument("--keep", action="store_true", help="keep the results of an earlier smoke run")
+    p = sub.add_parser("release", help="the final model and the report as files for a GitHub release"); _config_args(p)
+    p.add_argument("--tag", required=True, help="release tag, e.g. v2.0.0")
+    p.add_argument("--out", default=None, help="folder for the files (default: release/<tag>)")
     p = sub.add_parser("reevaluate", help="evaluate the trained runs of a stage again with the current evaluation")
     _config_args(p)
     p.add_argument("--stage", choices=STAGES, required=True)
@@ -193,6 +197,12 @@ def _dispatch(args) -> int:
     elif cmd == "smoke":
         from astrounets.smoke import smoke
         print(smoke(fresh=not args.keep))
+    elif cmd == "release":
+        from astrounets.release import make_release
+        out = make_release(_load(args), args.tag, args.out)
+        print(out)
+        print(f"gh release create {args.tag} --target cleanup --title 'astrounets {args.tag}' "
+              f"--notes-file {out}/RELEASE_NOTES.md {out}/*.zip {out}/SHA256SUMS")
     elif cmd == "reevaluate":
         from astrounets.workflow import reevaluate
         for line in reevaluate(_load(args), args.stage, args.part):

@@ -342,6 +342,7 @@ def test_reevaluate_redoes_outdated_evaluations_of_trained_runs_only(tmp_path, m
 
     calls = []
     monkeypatch.setattr(er, "evaluate", lambda c, run_dir, dataset, split: calls.append((run_dir.name, dataset, split)))
+    monkeypatch.setattr("astrounets.plots.plot_eval", lambda out, dpi: [])
     assert len(reevaluate(cfg, "models")) == 2
     assert sorted(calls) == [(old.name, "all", "val"), (old.name, "faber", "test")]
     calls.clear()

@@ -246,6 +246,13 @@ def test_choose_final_ranks_the_stage2_models_on_validation(tmp_path, monkeypatc
     calls.clear()
     wf.select(cfg, "final")
     assert calls == [], "evaluations on the validation split are reused"
+    assert json.loads(out.read_text())["chosen_by"] == "ranking"
+    # chosen by hand: that run becomes the final model, the ranking's best is kept for reference
+    by_hand = next(r.key for r in runs if r.key.startswith("mock/unet_noattn_"))
+    chosen = json.loads(wf.select(replace(cfg, {"workflow": {"final": {"run": by_hand}}}), "final").read_text())
+    assert chosen["run"] == by_hand and chosen["chosen_by"] == "workflow.final.run" and chosen["ranking_best"].startswith("mock/unet_attn_")
+    with pytest.raises(RuntimeError, match="not a stage-2 run"):
+        wf.select(replace(cfg, {"workflow": {"final": {"run": "mock-faber/" + by_hand.split("/")[1]}}}), "final")
 
 
 def test_figure_cutouts_show_their_own_region():
@@ -259,3 +266,54 @@ def test_figure_cutouts_show_their_own_region():
     for (y0, y1, x0, x1), row in zip(boxes, rows[1:]):
         np.testing.assert_array_equal(row[0], image[y0:y1, x0:x1])
         np.testing.assert_array_equal(row[1], image[y0:y1, x0:x1] + 1)
+
+
+def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path, monkeypatch):
+    import zipfile
+
+    import pandas as pd
+
+    from astrounets.files import write_json
+    from astrounets.release import make_release
+    from astrounets.workflow import final_path, report_index, results_path
+
+    cfg = smoke_config(tmp_path)
+    key = "mock/unet_attn_z_scale_mae-abcd1234"
+    run = cfg.runs_dir / key
+    (run / "checkpoints").mkdir(parents=True)
+    ps = cfg.dataset.patch_size
+    inp = keras.Input((ps, ps, 1))
+    keras.Model(inp, keras.layers.Activation("linear")(inp)).save(run / "checkpoints" / "best.keras")
+    save_config(cfg, run / "config.yaml")
+    write_json(run / "checkpoints" / "best.json", {"epoch": 6, "val_rec_loss": 0.1, "selected_by": "flux"})
+    write_json(run / "train.json", {"status": "finished", "epochs": 20, "best_epoch": 6, "selected_by": "flux"})
+    (run / "eval" / "mock_test" / "plots").mkdir(parents=True)
+    (run / "eval" / "mock_test" / "plots" / "examples.png").write_bytes(b"png")
+    write_json(final_path(cfg), {"run": key, "train_on": "mock", "selected_on": "mock:val", "chosen_by": "workflow.final.run",
+                                 "ranking_best": "mock/other", "score": 2.0, "candidates": 2, "ranked": 2})
+    results_path(cfg).parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"run": key, "test_on": "mock:test", "forced_flux_scatter_rec": 0.034, "forced_flux_scatter_noisy": 0.0325,
+                   "psnr_rec": 59.4, "psnr_noisy": 52.4, "ssim_rec": 0.984, "ssim_noisy": 0.937, "completeness_rec": 0.93,
+                   "completeness_noisy": 0.965, "purity_rec": 0.97, "purity_noisy": 0.95},
+                  {"run": "mock/other", "test_on": "mock:test"}]).to_csv(results_path(cfg), index=False)
+    report = report_index(cfg).parent
+    (report / "models" / "mock").mkdir(parents=True)
+    (report / "models" / "mock" / "huge.keras").write_bytes(b"x")
+    (report / "ranking.png").write_bytes(b"png")
+    report_index(cfg).write_text("index\n")
+
+    out = make_release(cfg, "v9.9.9", tmp_path / "release")
+    names = {p.name for p in out.iterdir()}
+    assert {"astrounets-v9.9.9-model.zip", "astrounets-v9.9.9-report.zip", "RELEASE_NOTES.md", "SHA256SUMS"} <= names
+    with zipfile.ZipFile(out / "astrounets-v9.9.9-report.zip") as z:
+        listed = z.namelist()
+    assert "astrounets-v9.9.9-report/ranking.png" in listed and not any("/models/" in n for n in listed)
+    assert "astrounets-v9.9.9-report/final_model_figures/mock_test/examples.png" in listed
+    with zipfile.ZipFile(out / "astrounets-v9.9.9-model.zip") as z:
+        z.extractall(tmp_path / "unzipped")
+    folder = tmp_path / "unzipped" / "astrounets-v9.9.9-model"
+    model = TrainedModel.load(folder)   # the released folder is a model folder for `astrounets denoise --model`
+    assert model.patch_size == ps
+    notes = (out / "RELEASE_NOTES.md").read_text()
+    assert "chosen by hand" in notes and "| mock:test | 1.05×" in notes and "+7.0" in notes and "epoch 6" in notes
+    assert len(pd.read_csv(folder / "test_results.csv")) == 1

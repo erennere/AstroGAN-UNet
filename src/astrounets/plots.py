@@ -4,6 +4,8 @@ Per run:      plots/history.png                    training and validation loss 
 Per eval set: eval/<dataset>_<split>/plots/
   examples.png       noisy | reconstruction | deep image, crops from both groups at several ratios
   completeness.png   completeness vs true AB magnitude, sparse and crowded crops
+  completeness_own.png  the same with each image searched at its own noise level, against the deep
+                     image's sources at its own noise (purity in the legend)
   dmag_vs_mag.png    measured - true magnitude vs true magnitude, sparse and crowded crops (detected sources)
   dmag_forced_vs_mag.png  the same with forced photometry: every deep-image source in its own aperture
   by_ratio.png       completeness, flux scatter, SSIM, PSNR vs exposure ratio on the same crops
@@ -271,6 +273,42 @@ def plot_completeness(sources: pd.DataFrame, path: Path, dpi: int) -> Path:
     return _save(fig, path, dpi)
 
 
+def plot_completeness_own(eval_dir: Path, samples: pd.DataFrame, path: Path, dpi: int) -> Path | None:
+    """Completeness vs true AB magnitude when each image is searched at its own noise level (truth: the
+    deep image at its own noise); purity and the noise relative to the noisy input in the legend."""
+    own_path = eval_dir / "sources_own.parquet"
+    if not own_path.exists() or "tp_own_rec" not in samples:
+        return None
+    own = pd.read_parquet(own_path)
+    if len(own) == 0:
+        return None
+    own = own.drop(columns=[c for c in ("ratio",) if c in own]).merge(samples[["sample_id", "crowded"]], on="sample_id", how="left")
+    own["crowded"] = own["crowded"].fillna(False).astype(bool)
+    plt = _pyplot()
+    fig, ax = plt.subplots(figsize=(7.5, 4.8))
+    bins = mag_bins(own["mag_true"])
+    centers = (bins[:-1] + bins[1:]) / 2
+    sample_groups = groups_of(samples)
+    for group, part in groups_of(own).items():
+        if group == "overall" and len(groups_of(own)) > 2:
+            continue
+        s = sample_groups[group]
+        for kind, style in (("rec", "-"), ("noisy", "--")):
+            frac = [part.loc[(part["mag_true"] >= lo) & (part["mag_true"] < hi), f"matched_{kind}"].mean()
+                    if ((part["mag_true"] >= lo) & (part["mag_true"] < hi)).sum() >= 5 else np.nan
+                    for lo, hi in zip(bins[:-1], bins[1:])]
+            found = s[f"n_own_{kind}"].sum()
+            purity = s[f"tp_own_{kind}"].sum() / found if found else np.nan
+            with np.errstate(divide="ignore", invalid="ignore"):
+                noise = np.nanmedian((s[f"sigma_own_{kind}"] / s["sigma_own_noisy"]).to_numpy(float))
+            ax.plot(centers, frac, style, marker="o", ms=3, color=GROUP_COLORS[group],
+                    label=f"{group}, {KINDS[kind]}: purity {purity:.3f}, noise {noise:.2f}x")
+    ax.set_xlabel("true AB magnitude (deep image, its own noise)"); ax.set_ylabel("completeness")
+    ax.set_title("each image searched at its own noise level", fontsize=10)
+    ax.set_ylim(0, 1.05); ax.legend(fontsize=7.5); ax.grid(alpha=0.3)
+    return _save(fig, path, dpi)
+
+
 def plot_dmag(sources: pd.DataFrame, path: Path, dpi: int, forced: bool = False) -> Path:
     """Δmag against true magnitude; forced: every deep-image source in its own aperture (no detection)."""
     plt = _pyplot()
@@ -510,6 +548,7 @@ def plot_eval(eval_dir: Path, dpi: int, detailed: bool = False) -> list[Path]:
     written = [p for p in [plot_examples(eval_dir, out_dir / "examples.png", dpi)] if p]
     if len(sources):
         written.append(plot_completeness(sources, out_dir / "completeness.png", dpi))
+        written += [p for p in [plot_completeness_own(eval_dir, samples, out_dir / "completeness_own.png", dpi)] if p]
         written.append(plot_dmag(sources, out_dir / "dmag_vs_mag.png", dpi))
         if "dmag_forced_rec" in sources:
             written.append(plot_dmag(sources, out_dir / "dmag_forced_vs_mag.png", dpi, forced=True))
