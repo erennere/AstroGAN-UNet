@@ -177,7 +177,9 @@ dithers), so the noise ratio is usually larger.
 `astrounets release -c configs/v2.yaml --tag v2.0.0` writes `release/v2.0.0/`: the final model as a zip
 (weights, config, model card and its test results; unzip it and give the folder to `astrounets denoise
 --model`), the study report as a zip (without the other models, with the final model's evaluation
-figures), `RELEASE_NOTES.md` and `SHA256SUMS`. It only packs files the workflow wrote. On Helix:
+figures), `RELEASE_NOTES.md` and `SHA256SUMS`. It only packs files the workflow wrote. If
+`astrounets realtest` was run on the final model (do it first), the model card gets a section on real short
+exposures and a limitation line from it, and the report zip its figures and tables (`realtest/`). On Helix:
 
 ```
 sbatch -p cpu-single -t 30 --mem=8gb --wrap ".venv/bin/astrounets release -c configs/v2.yaml --tag v2.0.0"

@@ -175,3 +175,15 @@ def test_the_sim_control_has_the_real_image_s_noise(tmp_path):
     assert abs(sky_sigma(p["sim"], back, p["valid"]) / sky_sigma(p["shallow"], back, p["valid"]) - 1) < 0.05
     assert abs(p["ratio_noise"] - 25) < 4
     assert max(abs(p["corr_x_shallow"]), abs(p["corr_y_shallow"])) < 0.05, "white noise in the mock shallow image"
+
+
+def test_pair_figure_zooms_on_the_measured_crops_even_at_the_image_edge():
+    """The covered region can start a few pixels in; a crop at x = 0 must still be shown where it was measured."""
+    from astrounets.plots import pair_boxes
+
+    valid = np.zeros((600, 500), bool)
+    valid[3:590, 2:500] = True
+    samples = [{"y": 256, "x": 0, "n_true": 40}, {"y": 0, "x": 256, "n_true": 10}, {"y": 256, "x": 256, "n_true": 30}]
+    region, boxes = pair_boxes(valid, samples, 256)
+    assert region == (3, 590, 2, 500)
+    assert boxes == [(256, 512, 0, 256), (256, 512, 256, 512)]

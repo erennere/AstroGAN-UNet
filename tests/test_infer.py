@@ -268,13 +268,11 @@ def test_figure_cutouts_show_their_own_region():
         np.testing.assert_array_equal(row[1], image[y0:y1, x0:x1] + 1)
 
 
-def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path, monkeypatch):
-    import zipfile
-
+def _release_study(tmp_path):
+    """A finished study as the release needs it: final model, results table, report."""
     import pandas as pd
 
     from astrounets.files import write_json
-    from astrounets.release import make_release
     from astrounets.workflow import final_path, report_index, results_path
 
     cfg = smoke_config(tmp_path)
@@ -303,7 +301,18 @@ def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path, mon
     (report / "models" / "mock" / "huge.keras").write_bytes(b"x")
     (report / "ranking.png").write_bytes(b"png")
     report_index(cfg).write_text("index\n")
+    return cfg
 
+
+def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path):
+    import zipfile
+
+    import pandas as pd
+
+    from astrounets.release import make_release
+
+    cfg = _release_study(tmp_path)
+    ps = cfg.dataset.patch_size
     out = make_release(cfg, "v9.9.9", tmp_path / "release")
     names = {p.name for p in out.iterdir()}
     assert {"astrounets-v9.9.9-model.zip", "astrounets-v9.9.9-report.zip", "RELEASE_NOTES.md", "SHA256SUMS"} <= names
@@ -320,3 +329,52 @@ def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path, mon
     assert "chosen by hand" in notes and "| mock:test | 1.05×" in notes and "+7.0" in notes and "epoch 6" in notes
     assert len(pd.read_csv(folder / "test_results.csv")) == 1
     assert "Do not detect sources" in notes and "At 11.2 x its pixel noise" in notes and "0.800 (0.550, at 11.2 x its noise)" in notes
+    assert "On real short exposures" not in notes, "no real-data test run yet"
+
+
+def _fake_realtest(cfg, run_name):
+    import pandas as pd
+
+    from astrounets.files import write_json
+    from astrounets.realtest import realtest_dir
+
+    out = realtest_dir(cfg)
+    group = {"n_samples": 302, "psnr_rec": 47.3, "psnr_noisy": 47.1, "completeness_own_noisy": 0.540}
+    write_json(out / "summary.json", {
+        "run": run_name, "pairs": 2, "pairs_tried": 2,
+        "real": {"overall": {**group, "forced_flux_scatter_rec": 0.074, "forced_flux_scatter_noisy": 0.071,
+                             "completeness_eqpur_rec": 0.527}},
+        "sim": {"overall": {**group, "forced_flux_scatter_rec": 0.023, "forced_flux_scatter_noisy": 0.017,
+                            "completeness_eqpur_rec": 0.734}},
+        "sim_corr": {"overall": {**group, "forced_flux_scatter_rec": 0.031, "forced_flux_scatter_noisy": 0.026,
+                                 "completeness_eqpur_rec": 0.651}}})
+    pd.DataFrame({"status": ["ok", "ok", "no overlap"], "target": ["A", "B", "C"], "sigma_shallow": [0.1, 0.2, 1.0],
+                  "sigma_rec": [0.063, 0.126, 1.0], "sigma_rec_sim": [0.024, 0.048, 1.0],
+                  "sigma_rec_sim_corr": [0.06, 0.12, 1.0]}).to_csv(out / "pairs.csv", index=False)
+    (out / "pairs").mkdir(exist_ok=True)
+    (out / "pairs" / "A_B.png").write_bytes(b"png")
+    return out
+
+
+def test_release_notes_report_the_real_data_test_of_the_final_model(tmp_path):
+    import zipfile
+
+    from astrounets.release import load_realtest, make_release
+
+    cfg = _release_study(tmp_path)
+    final = {"run": "mock/unet_attn_z_scale_mae-abcd1234"}
+    _fake_realtest(cfg, "another-run")
+    assert load_realtest(cfg, final) is None, "a real-data test of another model is left out"
+    _fake_realtest(cfg, "unet_attn_z_scale_mae-abcd1234")
+    rt = load_realtest(cfg, final)
+    assert rt["targets"] == 2 and abs(rt["left"]["real"] - 0.63) < 1e-9 and abs(rt["left"]["sim"] - 0.24) < 1e-9
+    out = make_release(cfg, "v9.9.9", tmp_path / "release2")
+    notes = (out / "RELEASE_NOTES.md").read_text()
+    assert "## On real short exposures" in notes and "| real short exposure | 63 % | 1.04×" in notes
+    assert "0.527 (0.540)" in notes and "it removes 37 % of their pixel noise (white noise at the same level: 76 %)" in notes
+    assert "does not improve photometry" in notes and "overstate what it does on real data" in notes
+    assert notes.index("## On real short exposures") < notes.index("## Use")
+    with zipfile.ZipFile(out / "astrounets-v9.9.9-report.zip") as z:
+        listed = z.namelist()
+    assert {"astrounets-v9.9.9-report/realtest/summary.json", "astrounets-v9.9.9-report/realtest/pairs.csv",
+            "astrounets-v9.9.9-report/realtest/pairs/A_B.png"} <= set(listed)

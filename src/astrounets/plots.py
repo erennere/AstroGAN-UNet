@@ -167,6 +167,15 @@ def compare_figure(path: Path, original: np.ndarray, rec: np.ndarray, hole: np.n
     return _save(fig, path, dpi)
 
 
+def pair_boxes(valid: np.ndarray, samples: list[dict], zoom: int) -> tuple[tuple, list[tuple]]:
+    """(y0, y1, x0, x1) of the region both images cover, and of the two crops with the most deep-image
+    sources (zoom pixels from their top-left corners y, x), all in image pixels."""
+    ys, xs = np.nonzero(valid)
+    region = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1)
+    best = sorted(samples, key=lambda s: -s.get("n_true", 0))[:2]
+    return region, [(int(s["y"]), int(s["y"]) + zoom, int(s["x"]), int(s["x"]) + zoom) for s in best]
+
+
 def pair_figure(path: Path, prepared: dict, title: str, samples: list[dict], dpi: int, zoom: int = 256) -> Path:
     """A real shallow image | its reconstruction | the deep image of the same sky (on the shallow image's
     grid) | the control (the deep image with white noise at the shallow image's level) | its
@@ -174,21 +183,19 @@ def pair_figure(path: Path, prepared: dict, title: str, samples: list[dict], dpi
     crops, those with the most deep-image sources. Every panel of a row has the deep image's display range."""
     plt = _pyplot()
     valid = prepared["valid"]
-    ys, xs = np.nonzero(valid)
-    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    (y0, y1, x0, x1), boxes = pair_boxes(valid, samples, zoom)
     keys = ("shallow", "rec", "deep", "sim", "rec_sim")
-    images = [np.where(valid, prepared[k], np.nan)[y0:y1, x0:x1].astype(np.float64) for k in keys]
-    lo, hi = _limits(images[2])
-    best = sorted(samples, key=lambda s: -s.get("n_true", 0))[:2]
-    boxes = [(s["y"] - y0, s["y"] - y0 + zoom, s["x"] - x0, s["x"] - x0 + zoom) for s in best]
-    factor = int(np.ceil(max(images[0].shape) / OVERVIEW_PIXELS))
-    rows = [[_block_mean(a, factor) for a in images]] + [[a[b0:b1, c0:c1] for a in images] for b0, b1, c0, c1 in boxes]
+    images = [np.where(valid, prepared[k], np.nan).astype(np.float64) for k in keys]
+    overview = [a[y0:y1, x0:x1] for a in images]
+    lo, hi = _limits(overview[2])
+    factor = int(np.ceil(max(overview[0].shape) / OVERVIEW_PIXELS))
+    rows = [[_block_mean(a, factor) for a in overview]] + [[a[b0:b1, c0:c1] for a in images] for b0, b1, c0, c1 in boxes]
     gray = plt.get_cmap("gray").with_extremes(bad=NO_DATA_COLOR)
     fig, axes = plt.subplots(len(rows), len(keys), figsize=(4 * len(keys), 4.7 * len(rows)), squeeze=False)
     names = ("real shallow image", "its reconstruction", "deep image", "control: deep + white noise", "its reconstruction")
     for r, row in enumerate(rows):
         if r == 0:
-            extent = (-0.5, images[0].shape[1] - 0.5, -0.5, images[0].shape[0] - 0.5)
+            extent = (x0 - 0.5, x1 - 0.5, y0 - 0.5, y1 - 0.5)
             label = "region in both" + (f" ({factor}x{factor} block mean)" if factor > 1 else "")
             rlo, rhi = lo, hi
         else:

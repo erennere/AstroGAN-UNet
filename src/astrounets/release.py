@@ -4,12 +4,15 @@ release/<tag>/
   astrounets-<tag>-model.zip   the final model (workflow.final: final.json): best.keras, config.yaml,
                                best.json, train.json, history.csv, MODEL_CARD.md and test_results.csv.
                                Unzip it and give the folder to `astrounets denoise --model`.
-  astrounets-<tag>-report.zip  the study report (figures, tables, index.txt) without the other models, and
-                               the final model's evaluation figures (final_model_figures/<test set>/)
+  astrounets-<tag>-report.zip  the study report (figures, tables, index.txt) without the other models, the
+                               final model's evaluation figures (final_model_figures/<test set>/) and, if
+                               `astrounets realtest` was run on the final model, its results (realtest/)
   RELEASE_NOTES.md             the text for the release page (the model card plus the file list)
   SHA256SUMS                   checksums of the two zip files
 
-Everything is taken from files the workflow wrote; nothing is trained or evaluated here.
+Everything is taken from files the workflow and `astrounets realtest` wrote; nothing is trained or
+evaluated here. The model card has a section on real short exposures when the real-data test was run on
+the final model.
 """
 from __future__ import annotations
 
@@ -41,7 +44,7 @@ def _commit(folder: Path) -> str:
         return "unknown"
 
 
-def _value(row: pd.Series, key: str) -> float:
+def _value(row, key: str) -> float:
     try:
         return float(row.get(key, float("nan")))
     except (TypeError, ValueError):
@@ -74,7 +77,86 @@ def results_table(rows: pd.DataFrame) -> list[str]:
     return lines
 
 
-def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, rows: pd.DataFrame, commit: str) -> str:
+REALTEST_INPUTS = (("real", "real short exposure", "sigma_rec"),
+                   ("sim", "deep image + white noise at the real noise level (the simulation)", "sigma_rec_sim"),
+                   ("sim_corr", "deep image + noise as correlated as the real noise", "sigma_rec_sim_corr"))
+
+
+def load_realtest(cfg: Config, final: dict) -> dict | None:
+    """The real-data test (`astrounets realtest`) of the final model, or None if it was not run on it."""
+    from astrounets.realtest import realtest_dir
+
+    folder = realtest_dir(cfg)
+    path = folder / "summary.json"
+    if not path.exists():
+        return None
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    if summary.get("run") != Path(final["run"]).name:
+        log.warning("%s is the real-data test of %s, not of the final model %s: left out", path, summary.get("run"),
+                    final["run"])
+        return None
+    pairs = pd.read_csv(folder / "pairs.csv") if (folder / "pairs.csv").exists() else pd.DataFrame()
+    ok = pairs[pairs["status"] == "ok"] if "status" in pairs else pairs
+    left = {name: float((ok[col] / ok["sigma_shallow"]).median()) if {col, "sigma_shallow"} <= set(ok) else float("nan")
+            for name, _, col in REALTEST_INPUTS}
+    return {"summary": summary, "left": left, "folder": folder, "targets": int(ok["target"].nunique()) if "target" in ok else 0}
+
+
+def realtest_section(rt: dict) -> list[str]:
+    """Markdown section: the final model on real short exposures against deep images of the same sky."""
+    s = rt["summary"]
+    real = s["real"]["overall"]
+    lines = [
+        "## On real short exposures", "",
+        f"`astrounets realtest`: {s['pairs']} pairs of real test-split images of the same sky from different visits "
+        f"({real['n_samples']} crops, {rt['targets']} targets), the deep one with at least 3x the exposure. The short "
+        "exposure is denoised and compared with the deep image, crop by crop as above. The same deep image with "
+        "white noise up to the real image's noise (the simulation the results above rest on), and with noise as "
+        "correlated between neighbouring pixels as the real noise, go through the same steps.", "",
+        "| input | noise left | flux error vs noisy input | PSNR gain [dB] | completeness at the noisy input's purity (noisy) |",
+        "|---|---|---|---|---|"]
+    for name, label, _ in REALTEST_INPUTS:
+        o = s.get(name, {}).get("overall")
+        if not o:
+            continue
+        flux = _value(o, "forced_flux_scatter_rec") / _value(o, "forced_flux_scatter_noisy")
+        lines.append(
+            f"| {label} | {_fmt(100 * rt['left'][name], '.0f')} % | {_fmt(flux, '.2f')}× "
+            f"({_fmt(_value(o, 'forced_flux_scatter_rec'), '.3f')} vs {_fmt(_value(o, 'forced_flux_scatter_noisy'), '.3f')} mag) | "
+            f"{_fmt(_value(o, 'psnr_rec') - _value(o, 'psnr_noisy'), '+.1f')} | "
+            f"{_fmt(_value(o, 'completeness_eqpur_rec'), '.3f')} ({_fmt(_value(o, 'completeness_own_noisy'), '.3f')}) |")
+    lines += ["", "Noise left: median over the pairs of the output's sky noise divided by the input's. Real images "
+              "differ from the deep ones by more than their noise (PSF from visit to visit, detector artefacts, "
+              "variable sources), so compare the model with the noisy input within a row, not across rows. Figures "
+              "and tables: `realtest/` in the report zip.", ""]
+    return lines
+
+
+def _realtest_note(rt: dict | None) -> list[str]:
+    """A limitation line from the real-data test."""
+    if rt is None:
+        return []
+    o = rt["summary"]["real"]["overall"]
+    left, white, corr = rt["left"]["real"], rt["left"]["sim"], rt["left"]["sim_corr"]
+    flux = _value(o, "forced_flux_scatter_rec") / _value(o, "forced_flux_scatter_noisy")
+    c_rec, c_noisy = _value(o, "completeness_eqpur_rec"), _value(o, "completeness_own_noisy")
+    photometry = (f"does not improve photometry (flux error {_fmt(flux, '.2f')}x the input's)" if not flux < 0.98
+                  else f"improves photometry (flux error {_fmt(flux, '.2f')}x the input's)")
+    detection = (f"or detection at equal purity (completeness {_fmt(c_rec, '.3f')} vs {_fmt(c_noisy, '.3f')})"
+                 if pd.isna(c_rec) or not c_rec > c_noisy + 0.01
+                 else f"and finds more sources at equal purity (completeness {_fmt(c_rec, '.3f')} vs {_fmt(c_noisy, '.3f')})")
+    line = (f"- **Real short exposures**: it removes {_fmt(100 * (1 - left), '.0f')} % of their pixel noise (white noise "
+            f"at the same level: {_fmt(100 * (1 - white), '.0f')} %) and {photometry} {detection}; see *On real short "
+            "exposures*.")
+    if left - white > 0.1 and abs(corr - left) < 0.1:
+        line += (f" Noise as correlated between neighbouring pixels as the real noise gives the same result "
+                 f"({_fmt(100 * (1 - corr), '.0f')} % removed): the training noise is white, the noise of real drizzled "
+                 "images is not, so the simulated results above overstate what it does on real data.")
+    return [line]
+
+
+def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, rows: pd.DataFrame, commit: str,
+               realtest: dict | None = None) -> str:
     m, s, t, n = run_cfg["model"], run_cfg["scaling"], run_cfg["train"], run_cfg["noise"]
     data = {}
     summary = cfg.dataset_dir(final["train_on"]) / "summary.json"
@@ -113,6 +195,7 @@ def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, r
         f"several higher thresholds (up to {max(OWN_LADDER) * cfg.eval.detect_nsigma:g} x its noise) at which its "
         "detections are as reliable as the noisy input's; – where none is.", "",
         *results_table(rows), "",
+        *(realtest_section(realtest) if realtest else []),
         "## Use", "",
         "```",
         f"astrounets denoise image_drz.fits --model astrounets-{tag}-model/ --out denoised/",
@@ -123,6 +206,7 @@ def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, r
         "## Limitations", "",
         "- Trained on simulated shorter exposures: white Gaussian noise added to drizzled images. Real short "
         "exposures have spatially correlated noise, and the photon noise of the sources themselves is not simulated.",
+        *_realtest_note(realtest),
         "- Photometry: see the flux error above; crowded fields (the `all` test set holds most crowded crops) "
         "lose more accuracy than deep extragalactic fields.",
         "- At the noisy input's detection threshold it finds slightly fewer of the faintest sources (completeness "
@@ -187,7 +271,8 @@ def make_release(cfg: Config, tag: str, out: str | Path | None = None) -> Path:
     results = pd.read_csv(results_path(cfg)) if results_path(cfg).exists() else pd.DataFrame(columns=["run", "test_on"])
     rows = results[results["run"] == final["run"]]
     commit = _commit(Path.cwd())
-    card = model_card(cfg, tag, final, run_cfg, train, rows, commit)
+    realtest = load_realtest(cfg, final)
+    card = model_card(cfg, tag, final, run_cfg, train, rows, commit, realtest)
 
     name = f"astrounets-{tag}-model"
     write_text(out / "MODEL_CARD.md", card)
@@ -204,6 +289,10 @@ def make_release(cfg: Config, tag: str, out: str | Path | None = None) -> Path:
     for plots in sorted((run_dir / "eval").glob("*/plots")):
         members += [(p, f"{rname}/final_model_figures/{plots.parent.name}/{p.relative_to(plots).as_posix()}")
                     for p in sorted(plots.rglob("*.png"))]
+    if realtest:
+        rt = realtest["folder"]
+        members += [(p, f"{rname}/realtest/{p.relative_to(rt).as_posix()}") for p in sorted(rt.rglob("*"))
+                    if p.is_file() and (p.suffix == ".png" or p.name in ("summary.json", "pairs.csv"))]
     report_zip = _zip(out / f"{rname}.zip", members)
 
     sums = "".join(f"{_sha256(p)}  {p.name}\n" for p in (model_zip, report_zip))
@@ -211,8 +300,8 @@ def make_release(cfg: Config, tag: str, out: str | Path | None = None) -> Path:
     notes = card + "\n## Files\n\n" + "\n".join([
         f"- `{model_zip.name}`: the model ({model_zip.stat().st_size / 1e6:.0f} MB); unzip and pass the folder to "
         "`astrounets denoise --model`.",
-        f"- `{report_zip.name}`: the study report (ranking, tuning, results figures and tables) and the evaluation "
-        "figures of this model.",
+        f"- `{report_zip.name}`: the study report (ranking, tuning, results figures and tables), the evaluation "
+        "figures of this model" + (" and its real-data test (`realtest/`)." if realtest else "."),
         "- `SHA256SUMS`: checksums."]) + "\n"
     write_text(out / "RELEASE_NOTES.md", notes)
     log.info("release %s written to %s", tag, out)
