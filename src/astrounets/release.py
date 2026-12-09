@@ -24,6 +24,7 @@ import pandas as pd
 import yaml
 
 from astrounets.config import Config
+from astrounets.evaluate.metrics import OWN_LADDER
 from astrounets.files import atomic, write_text
 from astrounets.workflow import final_path, report_index, results_path
 
@@ -82,9 +83,11 @@ def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, r
     flux_term = f" + {t.get('flux_weight', 0):g} x flux term (Gaussian-blurred residual, 1/2/4 px)" if t.get("flux_weight") else ""
     lines = [
         f"# astrounets {tag}: denoiser for HST WFC3/IR F160W images", "",
-        f"Model `{final['run']}` from the study in `{cfg.paths.runs}/` "
-        f"({'chosen by hand: workflow.final.run' if final.get('chosen_by') == 'workflow.final.run' else 'the best by the ranking rule'}"
-        f" on {final['selected_on']}). Repository commit {commit}.", "",
+        f"Model `{final['run']}` from the study in `{Path(cfg.paths.runs).name}/`, "
+        + (f"chosen by hand (workflow.final.run; the ranking on {final['selected_on']} preferred "
+           f"`{final.get('ranking_best')}`)" if final.get("chosen_by") == "workflow.final.run"
+           else f"the best by the ranking rule on {final['selected_on']}")
+        + f". Repository commit {commit}.", "",
         "## What it is", "",
         f"- {'U-Net' if m['type'] == 'unet' else 'GAN (U-Net generator, conditional PatchGAN)'}, depth {m['depth']}, "
         f"{m['filters']} filters, {'attention gates, ' if m.get('attention') else ''}"
@@ -106,7 +109,9 @@ def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, r
         "(measured − true) magnitude of every deep-image source measured in its own aperture, model divided by "
         "noisy input (below 1 = better than the noisy input). Completeness and purity: detection with the noisy "
         "input's threshold; \"at own noise\": each image searched at its own noise level against the deep "
-        "image's sources at its own noise.", "",
+        "image's sources at its own noise. \"At the noisy input's purity\": the output searched at the lowest of "
+        f"several higher thresholds (up to {max(OWN_LADDER) * cfg.eval.detect_nsigma:g} x its noise) at which its "
+        "detections are as reliable as the noisy input's; – where none is.", "",
         *results_table(rows), "",
         "## Use", "",
         "```",
