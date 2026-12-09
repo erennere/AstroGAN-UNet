@@ -54,8 +54,9 @@ def _fmt(x: float, spec: str) -> str:
 def results_table(rows: pd.DataFrame) -> list[str]:
     """Markdown table of the final model on each test set, against the noisy input."""
     lines = ["| test set | flux error vs noisy input | PSNR gain [dB] | SSIM (noisy) | completeness (noisy) | "
-             "purity (noisy) | completeness at own noise (noisy) | purity at own noise (noisy) |",
-             "|---|---|---|---|---|---|---|---|"]
+             "purity (noisy) | completeness at own noise (noisy) | purity at own noise (noisy) | "
+             "completeness at the noisy input's purity (noisy) |",
+             "|---|---|---|---|---|---|---|---|---|"]
     for _, r in rows.iterrows():
         flux = _value(r, "forced_flux_scatter_rec") / _value(r, "forced_flux_scatter_noisy")
         lines.append(
@@ -66,7 +67,9 @@ def results_table(rows: pd.DataFrame) -> list[str]:
             f"{_fmt(_value(r, 'completeness_rec'), '.3f')} ({_fmt(_value(r, 'completeness_noisy'), '.3f')}) | "
             f"{_fmt(_value(r, 'purity_rec'), '.3f')} ({_fmt(_value(r, 'purity_noisy'), '.3f')}) | "
             f"{_fmt(_value(r, 'completeness_own_rec'), '.3f')} ({_fmt(_value(r, 'completeness_own_noisy'), '.3f')}) | "
-            f"{_fmt(_value(r, 'purity_own_rec'), '.3f')} ({_fmt(_value(r, 'purity_own_noisy'), '.3f')}) |")
+            f"{_fmt(_value(r, 'purity_own_rec'), '.3f')} ({_fmt(_value(r, 'purity_own_noisy'), '.3f')}) | "
+            f"{_fmt(_value(r, 'completeness_eqpur_rec'), '.3f')} ({_fmt(_value(r, 'completeness_own_noisy'), '.3f')}"
+            f"{', at ' + _fmt(_value(r, 'eqpur_nsigma_rec'), '.1f') + ' x its noise' if pd.notna(_value(r, 'eqpur_nsigma_rec')) else ''}) |")
     return lines
 
 
@@ -119,10 +122,32 @@ def model_card(cfg: Config, tag: str, final: dict, run_cfg: dict, train: dict, r
         "lose more accuracy than deep extragalactic fields.",
         "- At the noisy input's detection threshold it finds slightly fewer of the faintest sources (completeness "
         "above).",
+        *_detection_note(rows),
         "- Bad pixels and cosmic-ray residuals in the input are kept and stand out once the noise is removed.",
         "- F160W only.",
     ]
     return "\n".join(lines) + "\n"
+
+
+def _detection_note(rows: pd.DataFrame) -> list[str]:
+    """A limitation line when searching the output at its own pixel noise lets spurious sources through."""
+    worst = None
+    for _, r in rows.iterrows():
+        drop = _value(r, "purity_own_noisy") - _value(r, "purity_own_rec")
+        if pd.notna(drop) and drop > 0.02 and (worst is None or drop > worst[0]):
+            worst = (drop, r)
+    if worst is None:
+        return []
+    r = worst[1]
+    line = (f"- Do not detect sources on the output with a threshold set by its pixel noise: its leftover errors are "
+            f"smooth and correlated, so that noise looks {_fmt(_value(r, 'sigma_ratio_own_rec'), '.2f')}x the input's and "
+            f"spurious blobs pass (purity {_fmt(_value(r, 'purity_own_rec'), '.2f')} vs "
+            f"{_fmt(_value(r, 'purity_own_noisy'), '.2f')} on {r['test_on']}).")
+    if pd.notna(_value(r, "eqpur_nsigma_rec")):
+        line += (f" At {_fmt(_value(r, 'eqpur_nsigma_rec'), '.1f')} x its pixel noise it reaches the noisy input's purity, "
+                 f"with completeness {_fmt(_value(r, 'completeness_eqpur_rec'), '.3f')} vs "
+                 f"{_fmt(_value(r, 'completeness_own_noisy'), '.3f')}.")
+    return [line]
 
 
 def _zip(path: Path, members: list[tuple[Path, str]]) -> Path:

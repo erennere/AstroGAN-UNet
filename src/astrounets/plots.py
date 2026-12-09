@@ -276,6 +276,8 @@ def plot_completeness(sources: pd.DataFrame, path: Path, dpi: int) -> Path:
 def plot_completeness_own(eval_dir: Path, samples: pd.DataFrame, path: Path, dpi: int) -> Path | None:
     """Completeness vs true AB magnitude when each image is searched at its own noise level (truth: the
     deep image at its own noise); purity and the noise relative to the noisy input in the legend."""
+    from astrounets.evaluate.metrics import equal_purity
+
     own_path = eval_dir / "sources_own.parquet"
     if not own_path.exists() or "tp_own_rec" not in samples:
         return None
@@ -303,6 +305,15 @@ def plot_completeness_own(eval_dir: Path, samples: pd.DataFrame, path: Path, dpi
                 noise = np.nanmedian((s[f"sigma_own_{kind}"] / s["sigma_own_noisy"]).to_numpy(float))
             ax.plot(centers, frac, style, marker="o", ms=3, color=GROUP_COLORS[group],
                     label=f"{group}, {KINDS[kind]}: purity {purity:.3f}, noise {noise:.2f}x")
+        eq = equal_purity(s)
+        col = f"matched_rec_t{eq['eqpur_index']}"
+        if eq["eqpur_index"] > 0 and col in part:
+            frac = [part.loc[(part["mag_true"] >= lo) & (part["mag_true"] < hi), col].mean()
+                    if ((part["mag_true"] >= lo) & (part["mag_true"] < hi)).sum() >= 5 else np.nan
+                    for lo, hi in zip(bins[:-1], bins[1:])]
+            ax.plot(centers, frac, ":", marker="s", ms=3, color=GROUP_COLORS[group],
+                    label=f"{group}, reconstruction at the noisy input's purity ({eq['eqpur_nsigma_rec']:.1f} x its noise): "
+                          f"purity {eq['purity_eqpur_rec']:.3f}")
     ax.set_xlabel("true AB magnitude (deep image, its own noise)"); ax.set_ylabel("completeness")
     ax.set_title("each image searched at its own noise level", fontsize=10)
     ax.set_ylim(0, 1.05); ax.legend(fontsize=7.5); ax.grid(alpha=0.3)

@@ -27,8 +27,9 @@ log = logging.getLogger(__name__)
 
 # Raised whenever the evaluation measures something new, so that older evaluations are redone
 # (2: forced photometry of every deep-image source in its own aperture; 3: each image also searched at its
-# own noise level against the deep image's sources at its own noise, sources_own.parquet).
-EVAL_VERSION = 3
+# own noise level against the deep image's sources at its own noise, sources_own.parquet; 4: the
+# reconstruction also at higher thresholds, its completeness at the noisy input's purity).
+EVAL_VERSION = 4
 
 
 def example_ids(table: pd.DataFrame, n: int) -> set:

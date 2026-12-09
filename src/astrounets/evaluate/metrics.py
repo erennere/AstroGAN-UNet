@@ -81,6 +81,13 @@ def compare(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, threshold: fl
     return sample, sources
 
 
+# The reconstruction is also searched at higher thresholds (these factors x eval.detect_nsigma x its own
+# noise): its leftover errors are smooth and correlated, so its pixel noise understates them and the
+# standard threshold lets spurious blobs through. equal_purity() picks the lowest of these thresholds at
+# which its purity reaches the noisy input's and reports the completeness there.
+OWN_LADDER = (1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0)
+
+
 def compare_own(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, valid: np.ndarray, e: Eval,
                 photflam: float, photplam: float) -> tuple[dict, pd.DataFrame]:
     """Detection at each image's own noise level: the deep image, the noisy input and the reconstruction
@@ -89,13 +96,15 @@ def compare_own(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, valid: np
     reconstruction can show sources the noisy input misses, and every detection it makes that is not in
     the deep image counts against its purity. One background (from the deep image) for all three."""
     back = background(clean, e)
-    sample = {}
+    sample = {"nsigma_own": e.detect_nsigma}
     images = {"deep": clean, "noisy": noisy, "rec": rec}
     for name, image in images.items():
         sample[f"sigma_own_{name}"] = sky_sigma(image, back, valid) if back is not None else float("nan")
     if back is None or not np.isfinite(sample["sigma_own_deep"]):
-        sample.update({"n_true_own": 0, **{f"{k}_own_{kind}": 0 for k in ("n", "tp") for kind in ("rec", "noisy")}})
-        return sample, pd.DataFrame(columns=["x", "y", "flux_true", "mag_true", "matched_rec", "matched_noisy"])
+        sample.update({"n_true_own": 0, **{f"{k}_own_{kind}": 0 for k in ("n", "tp") for kind in ("rec", "noisy")},
+                       **{f"{k}_own_rec_t{i}": 0 for k in ("n", "tp") for i in range(len(OWN_LADDER))}})
+        return sample, pd.DataFrame(columns=["x", "y", "flux_true", "mag_true", "matched_rec", "matched_noisy",
+                                             *(f"matched_rec_t{i}" for i in range(len(OWN_LADDER)))])
     true = measure(clean, e.detect_nsigma * sample["sigma_own_deep"], e, back)
     sources = pd.DataFrame({"x": true["x"].to_numpy(float), "y": true["y"].to_numpy(float),
                             "flux_true": true["flux"].to_numpy(float)})
@@ -109,7 +118,40 @@ def compare_own(clean: np.ndarray, noisy: np.ndarray, rec: np.ndarray, valid: np
         matched[i_true] = True
         sources[f"matched_{kind}"] = matched
         sample[f"n_own_{kind}"], sample[f"tp_own_{kind}"] = len(cat), len(i_true)
+    sigma = sample["sigma_own_rec"]
+    for i, factor in enumerate(OWN_LADDER):
+        if i == 0:
+            n, tp, matched = sample["n_own_rec"], sample["tp_own_rec"], sources["matched_rec"].to_numpy(bool)
+        else:
+            cat = measure(rec, factor * e.detect_nsigma * sigma, e, back) if np.isfinite(sigma) else pd.DataFrame(columns=["x", "y"])
+            i_true, _ = match(true[["x", "y"]].to_numpy(), cat[["x", "y"]].to_numpy(), e.match_radius)
+            matched = np.zeros(len(sources), bool)
+            matched[i_true] = True
+            n, tp = len(cat), len(i_true)
+        sources[f"matched_rec_t{i}"] = matched
+        sample[f"n_own_rec_t{i}"], sample[f"tp_own_rec_t{i}"] = n, tp
     return sample, sources
+
+
+def equal_purity(samples: pd.DataFrame) -> dict:
+    """The reconstruction at the lowest OWN_LADDER threshold whose purity reaches the noisy input's purity
+    (both against the deep image at its own noise): index into the ladder, threshold in units of the
+    reconstruction's own noise, completeness and purity there. NaN (index -1) if no threshold reaches it."""
+    none = {"eqpur_index": -1, "eqpur_nsigma_rec": float("nan"), "completeness_eqpur_rec": float("nan"),
+            "purity_eqpur_rec": float("nan")}
+    if "tp_own_rec_t0" not in samples or len(samples) == 0 or samples["n_true_own"].sum() == 0:
+        return none
+    found = samples["n_own_noisy"].sum()
+    if not found:
+        return none
+    target = samples["tp_own_noisy"].sum() / found
+    nsigma = float(samples["nsigma_own"].iloc[0]) if "nsigma_own" in samples else float("nan")
+    for i, factor in enumerate(OWN_LADDER):
+        n, tp = samples[f"n_own_rec_t{i}"].sum(), samples[f"tp_own_rec_t{i}"].sum()
+        if n and tp / n >= target:
+            return {"eqpur_index": i, "eqpur_nsigma_rec": factor * nsigma,
+                    "completeness_eqpur_rec": float(tp / samples["n_true_own"].sum()), "purity_eqpur_rec": float(tp / n)}
+    return none
 
 
 MIN_SOURCES = 10  # fewer measured sources give no bias or scatter (one source has scatter 0)
@@ -163,9 +205,12 @@ def _own_measures(samples: pd.DataFrame, kind: str) -> dict:
     with np.errstate(divide="ignore", invalid="ignore"):
         ratio = (samples[f"sigma_own_{kind}"] / samples["sigma_own_noisy"]).to_numpy(float)
     ratio = ratio[np.isfinite(ratio)]
-    return {f"completeness_own_{kind}": float(tp / n_true) if n_true else float("nan"),
-            f"purity_own_{kind}": float(tp / n_found) if n_found else float("nan"),
-            f"sigma_ratio_own_{kind}": float(np.median(ratio)) if ratio.size else float("nan")}
+    out = {f"completeness_own_{kind}": float(tp / n_true) if n_true else float("nan"),
+           f"purity_own_{kind}": float(tp / n_found) if n_found else float("nan"),
+           f"sigma_ratio_own_{kind}": float(np.median(ratio)) if ratio.size else float("nan")}
+    if kind == "rec":
+        out.update(equal_purity(samples))
+    return out
 
 
 def _forced_measures(sources: pd.DataFrame, kind: str) -> dict:
@@ -201,6 +246,7 @@ def summary(samples: pd.DataFrame, sources: pd.DataFrame, mag_bins: list[float],
         row = summarise(group, sources[sources["sample_id"].isin(group["sample_id"])])
         per_ratio.append({"ratio": float(ratio), **row})
     per_mag = []
+    eq_index = overall.get("eqpur_index", -1)
     for lo, hi in zip(mag_bins[:-1], mag_bins[1:]):
         sel = (sources["mag_true"] >= lo) & (sources["mag_true"] < hi)
         row = {"mag_lo": lo, "mag_hi": hi, "n": int(sel.sum())}
@@ -215,6 +261,9 @@ def summary(samples: pd.DataFrame, sources: pd.DataFrame, mag_bins: list[float],
             row["n_own"] = int(sel_own.sum())
             for kind in ("rec", "noisy"):
                 row[f"completeness_own_{kind}"] = float(own.loc[sel_own, f"matched_{kind}"].mean()) if sel_own.any() else float("nan")
+            col = f"matched_rec_t{eq_index}"
+            row["completeness_eqpur_rec"] = (float(own.loc[sel_own, col].mean())
+                                             if eq_index >= 0 and col in own and sel_own.any() else float("nan"))
         per_mag.append(row)
     # ranking measures per group: <measure>_<group>, guard_ok_<group>, n_samples_<group>; beats_noisy_<group>:
     # forced flux scatter of the reconstruction at most that of the noisy input (reported, not a filter)

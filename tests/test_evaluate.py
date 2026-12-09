@@ -153,6 +153,8 @@ def test_evaluate_identity_model_equals_noisy_input(mock_data):
     for o in result["groups"].values():
         assert o["completeness_own_rec"] == o["completeness_own_noisy"] and o["purity_own_rec"] == o["purity_own_noisy"]
         assert o["sigma_ratio_own_rec"] == pytest.approx(1.0)
+        # the identity reaches the noisy input's purity at the standard threshold, with the same completeness
+        assert o["eqpur_index"] == 0 and o["completeness_eqpur_rec"] == o["completeness_own_noisy"]
 
 
 def test_psnr_is_the_median_over_crops():
@@ -260,5 +262,24 @@ def test_each_image_searched_at_its_own_noise(cfg):
     assert perfect["sigma_own_noisy"] > 2 * perfect["sigma_own_deep"] and src["matched_rec"].all()
     same, _ = compare_own(clean, noisy, noisy.copy(), valid, cfg.eval, 1.9e-20, 15369.0)
     assert same["tp_own_rec"] == same["tp_own_noisy"] and same["n_own_rec"] == same["n_own_noisy"]
-    smooth, _ = compare_own(clean, noisy, gaussian_filter(noisy, 1.0), valid, cfg.eval, 1.9e-20, 15369.0)
+    smooth, smooth_src = compare_own(clean, noisy, gaussian_filter(noisy, 1.0), valid, cfg.eval, 1.9e-20, 15369.0)
     assert smooth["sigma_own_rec"] < 0.6 * smooth["sigma_own_noisy"]
+    # higher thresholds find fewer sources, never more; the first rung is the standard threshold
+    found = [smooth[f"n_own_rec_t{i}"] for i in range(9)]
+    assert found == sorted(found, reverse=True) and smooth["n_own_rec_t0"] == smooth["n_own_rec"]
+    assert (smooth_src["matched_rec_t0"] == smooth_src["matched_rec"]).all()
+
+
+def test_equal_purity_takes_the_lowest_threshold_that_reaches_the_noisy_purity():
+    from astrounets.evaluate.metrics import OWN_LADDER, equal_purity
+
+    row = {"n_true_own": 100, "n_own_noisy": 60, "tp_own_noisy": 57, "nsigma_own": 2.25}   # noisy purity 0.95
+    purity = [0.60, 0.80, 0.90, 0.96, 0.98, 0.99, 1.0, 1.0, 1.0]
+    found = [150, 110, 100, 90, 80, 70, 60, 50, 40]
+    for i in range(len(OWN_LADDER)):
+        row[f"n_own_rec_t{i}"], row[f"tp_own_rec_t{i}"] = found[i], round(found[i] * purity[i])
+    eq = equal_purity(pd.DataFrame([row]))
+    assert eq["eqpur_index"] == 3 and eq["eqpur_nsigma_rec"] == pytest.approx(OWN_LADDER[3] * 2.25)
+    assert eq["completeness_eqpur_rec"] == pytest.approx(round(90 * 0.96) / 100) and eq["purity_eqpur_rec"] >= 0.95
+    row.update({f"tp_own_rec_t{i}": 0 for i in range(len(OWN_LADDER))})
+    assert equal_purity(pd.DataFrame([row]))["eqpur_index"] == -1   # never reaches it: no number

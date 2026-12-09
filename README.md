@@ -208,7 +208,7 @@ always shown separately, and the reconstruction always next to the noisy input o
   - `examples.png`: noisy | reconstruction | deep image, crops of both groups at low to high ratios;
   - `completeness.png`: completeness against true AB magnitude;
   - `completeness_own.png`: the same with each image searched at its own noise level (purity and noise in
-    the legend);
+    the legend), and the reconstruction at the noisy input's purity (dotted);
   - `dmag_vs_mag.png`: measured − true magnitude against true magnitude;
   - `dmag_forced_vs_mag.png`: the same for forced photometry (every deep-image source, measured in its
     deep-image aperture);
@@ -316,7 +316,12 @@ the same model.
   noise, measured from the image alone (robust spread outside sources), as one would search an image
   without the others. Truth is the deep image at its own (low) noise; `completeness_own_*`, `purity_own_*`
   and `sigma_ratio_own_*` (noise relative to the noisy input) are in the summaries,
-  `sources_own.parquet` holds the matches.
+  `sources_own.parquet` holds the matches. A reconstruction's leftover errors are smooth and correlated, so
+  its pixel noise understates them and that threshold lets spurious blobs through; it is therefore also
+  searched at higher thresholds (`OWN_LADDER` x the standard one, since `EVAL_VERSION` 4), and
+  `completeness_eqpur_rec` is its completeness at the lowest of them whose purity reaches the noisy
+  input's (`eqpur_nsigma_rec`: that threshold in units of its own noise) - the fair comparison with
+  `completeness_own_noisy`.
   PSNR is computed per crop (with that crop's deep-image range) and reported as the median over crops;
   until November 2026 it came from the mean error over all crops, where a few bright crops dominated.
 - **Ranking** (stage 1): weighted mean of the ranks in flux scatter, |flux bias|, SSIM, radius error and

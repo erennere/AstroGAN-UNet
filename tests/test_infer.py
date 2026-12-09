@@ -294,7 +294,9 @@ def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path, mon
     results_path(cfg).parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame([{"run": key, "test_on": "mock:test", "forced_flux_scatter_rec": 0.034, "forced_flux_scatter_noisy": 0.0325,
                    "psnr_rec": 59.4, "psnr_noisy": 52.4, "ssim_rec": 0.984, "ssim_noisy": 0.937, "completeness_rec": 0.93,
-                   "completeness_noisy": 0.965, "purity_rec": 0.97, "purity_noisy": 0.95},
+                   "completeness_noisy": 0.965, "purity_rec": 0.97, "purity_noisy": 0.95, "completeness_own_rec": 0.939,
+                   "completeness_own_noisy": 0.55, "purity_own_rec": 0.656, "purity_own_noisy": 0.988,
+                   "sigma_ratio_own_rec": 0.2, "completeness_eqpur_rec": 0.8, "eqpur_nsigma_rec": 11.25},
                   {"run": "mock/other", "test_on": "mock:test"}]).to_csv(results_path(cfg), index=False)
     report = report_index(cfg).parent
     (report / "models" / "mock").mkdir(parents=True)
@@ -317,3 +319,4 @@ def test_release_packs_the_final_model_so_that_denoise_can_load_it(tmp_path, mon
     notes = (out / "RELEASE_NOTES.md").read_text()
     assert "chosen by hand" in notes and "| mock:test | 1.05×" in notes and "+7.0" in notes and "epoch 6" in notes
     assert len(pd.read_csv(folder / "test_results.csv")) == 1
+    assert "Do not detect sources" in notes and "At 11.2 x its pixel noise" in notes and "0.800 (0.550, at 11.2 x its noise)" in notes

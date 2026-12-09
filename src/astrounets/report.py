@@ -37,6 +37,8 @@ MEASURES = {  # summary key (per group) -> (label, transform)
     "ssim": ("SSIM", lambda g: g["ssim_rec"]),
     "completeness_own_gain": ("completeness gain, each image at its own noise (reconstruction − noisy)",
                               lambda g: g.get("completeness_own_rec", np.nan) - g.get("completeness_own_noisy", np.nan)),
+    "completeness_eqpur_gain": ("completeness gain at the noisy input's purity (reconstruction − noisy)",
+                                lambda g: g.get("completeness_eqpur_rec", np.nan) - g.get("completeness_own_noisy", np.nan)),
     "purity_own_gain": ("purity gain, each image at its own noise (reconstruction − noisy)",
                         lambda g: g.get("purity_own_rec", np.nan) - g.get("purity_own_noisy", np.nan)),
 }
