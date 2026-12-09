@@ -144,6 +144,34 @@ model = TrainedModel.load("runs/_workflow/report/models/all/<run>")
 rec = model.denoise(image, weight)           # 2-D arrays in e-/s; any size
 ```
 
+## Real-data test
+
+The evaluation simulates short exposures by adding white noise to deep images. `astrounets realtest`
+checks the final model on real short exposures instead: pairs of test-split images of the same sky from
+different visits, the deep one with at least `realtest.min_ratio` (3) times the exposure.
+
+```
+astrounets realtest -c configs/v2.yaml                  # all pairs (at most realtest.max_pairs)
+astrounets realtest -c configs/v2.yaml --pairs-only     # only choose the pairs: pairs.csv
+sbatch workflow/helix/realtest.sbatch -c configs/v2.yaml   # on Helix (a GPU job, log realtest-<id>.log)
+```
+
+Per pair the deep image is resampled onto the shallow image's pixels (WCS, then aligned on bright
+sources: different visits can be off by a few pixels), the shallow image's sky level is matched, and the
+shallow image is denoised whole. Every 256 px crop both images cover is measured as in the evaluation,
+with the deep image as the truth. Two controls go through the same steps: the deep image with white
+noise up to the shallow image's pixel noise (`sim`, the evaluation's simulation at the real noise
+level) and with noise of the real image's neighbour correlation (`sim_corr`). Where the model does well
+on `sim` but not on the real image, the difference lies in the noise, not in the comparison (PSF,
+alignment, variable sources and detector artefacts affect the controls alike).
+
+Results in `<runs>/_workflow/realtest/`: `real/`, `sim/`, `sim_corr/` (each laid out like an evaluation,
+with its figures), `pairs.csv` (per pair: offsets, noise levels, noise correlation, crops),
+`summary.json` and `pairs/<shallow>_<deep>.png`. A crop's `ratio` is its noise ratio
+(sigma_shallow / sigma_deep)^2, comparable to the evaluation's gamma; the exposure ratio is
+`ratio_exposure`. Real short exposures are noisier than their exposure time says (read noise, fewer
+dithers), so the noise ratio is usually larger.
+
 ## Release
 
 `astrounets release -c configs/v2.yaml --tag v2.0.0` writes `release/v2.0.0/`: the final model as a zip
@@ -190,6 +218,7 @@ runs/<dataset>/<model>_<attn>_<scaling>_<loss>-<hash8>/      (study 2: runs_v2/.
     eval/<dataset>_<split>/   summary.json  samples.parquet  sources.parquet  plots/
 runs/_workflow/
     config.yaml               the configuration the running workflow uses
+    realtest/                 astrounets realtest: real/ sim/ sim_corr/ pairs.csv summary.json pairs/
     models/ranking.csv  tune/choice.csv  datasets/results.csv  final/final.json
     report/                   the study's figures, tables and final models (see Figures)
     logs/                     background workflow logs

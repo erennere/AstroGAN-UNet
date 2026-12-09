@@ -222,3 +222,17 @@ denoise:
   tta: false               # average over the 8 rotations and flips (8x the time)
   figure: true             # original | reconstruction | difference: whole image and a cutout
   zoom: 256                # side of the full-resolution cutout(s) in the figure, pixels
+
+# ---- realtest: the final model on real shallow images against deep images of the same sky ----------
+# (`astrounets realtest`): pairs of images of one split from different visits, the deep one resampled onto
+# the shallow one's pixels; measured crop by crop as in the evaluation. Results in <runs>/_workflow/realtest.
+realtest:
+  split: test              # pairs from this split only (images the model was neither trained nor chosen on)
+  min_ratio: 3.0           # deep exposure per pixel / shallow exposure per pixel, at least
+  max_separation: 40.0     # arcsec between the image centres
+  max_pairs: 40
+  max_per_tile: 6          # pairs per sky tile, so that one well-observed field does not decide the result
+  max_per_deep: 2          # pairs per deep image
+  min_crops: 2             # pairs with fewer crops where both images have data are skipped
+  align_nsigma: 10.0       # bright sources for aligning the deep image: this many sigma above the sky
+  figures: 8               # comparison figures (shallow | denoised | deep) for the first pairs

@@ -88,6 +88,11 @@ def parser() -> argparse.ArgumentParser:
     p = sub.add_parser("release", help="the final model and the report as files for a GitHub release"); _config_args(p)
     p.add_argument("--tag", required=True, help="release tag, e.g. v2.0.0")
     p.add_argument("--out", default=None, help="folder for the files (default: release/<tag>)")
+    p = sub.add_parser("realtest", help="the final model on real shallow images against deep images of the same sky")
+    _config_args(p)
+    p.add_argument("--model", default=None, help="model folder (default: denoise.model, 'best' = the study's final model)")
+    p.add_argument("--max-pairs", type=int, default=None, help="only the first N image pairs (default: realtest.max_pairs)")
+    p.add_argument("--pairs-only", action="store_true", help="only choose the pairs and write pairs.csv")
     p = sub.add_parser("reevaluate", help="evaluate the trained runs of a stage again with the current evaluation")
     _config_args(p)
     p.add_argument("--stage", choices=STAGES, required=True)
@@ -203,6 +208,16 @@ def _dispatch(args) -> int:
         print(out)
         print(f"gh release create {args.tag} --target cleanup --title 'astrounets {args.tag}' "
               f"--notes-file {out}/RELEASE_NOTES.md {out}/*.zip {out}/SHA256SUMS")
+    elif cmd == "realtest":
+        from astrounets.realtest import find_pairs, realtest_dir, run_realtest
+        cfg = _load(args)
+        if args.pairs_only:
+            from astrounets.files import write_csv
+            pairs = find_pairs(cfg)
+            path = write_csv(pairs, realtest_dir(cfg) / "pairs.csv")
+            print(f"{len(pairs)} pairs -> {path}")
+        else:
+            print(run_realtest(cfg, args.model, args.max_pairs))
     elif cmd == "reevaluate":
         from astrounets.workflow import reevaluate
         for line in reevaluate(_load(args), args.stage, args.part):

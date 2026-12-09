@@ -259,6 +259,19 @@ class Denoise:
 
 
 @dataclass(frozen=True)
+class Realtest:
+    split: str
+    min_ratio: float
+    max_separation: float
+    max_pairs: int
+    max_per_tile: int
+    max_per_deep: int
+    min_crops: int
+    align_nsigma: float
+    figures: int
+
+
+@dataclass(frozen=True)
 class Config:
     seed: int
     paths: Paths
@@ -275,6 +288,7 @@ class Config:
     ranking: Ranking
     workflow: Workflow
     denoise: Denoise
+    realtest: Realtest
     root: str  # repository root; set by the loader, never written in YAML
 
     # ---- derived locations ------------------------------------------------------------------
@@ -699,6 +713,12 @@ def _validate_workflow(cfg: Config, need) -> None:
     need(sep == ":" and split in SPLITS and dataset in cfg.datasets,
          f"workflow.final.select_on: '{w.final.select_on}' must be <dataset>:<split> with a dataset from datasets "
          f"and a split from {SPLITS}")
+    r = cfg.realtest
+    need(r.split in SPLITS, f"realtest.split must be one of {SPLITS}")
+    need(r.min_ratio > 1, "realtest.min_ratio must be > 1")
+    need(r.max_separation > 0 and r.align_nsigma > 0, "realtest.max_separation and realtest.align_nsigma must be > 0")
+    need(min(r.max_pairs, r.max_per_tile, r.max_per_deep, r.min_crops) >= 1 and r.figures >= 0,
+         "realtest.max_pairs, max_per_tile, max_per_deep, min_crops must be >= 1 and figures >= 0")
     n = cfg.denoise
     need(bool(n.model.strip()), "denoise.model: 'best' or a model folder")
     need(n.overlap >= 0 and n.batch_size >= 1 and n.zoom >= 16,

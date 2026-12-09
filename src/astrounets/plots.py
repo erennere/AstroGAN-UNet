@@ -167,6 +167,49 @@ def compare_figure(path: Path, original: np.ndarray, rec: np.ndarray, hole: np.n
     return _save(fig, path, dpi)
 
 
+def pair_figure(path: Path, prepared: dict, title: str, samples: list[dict], dpi: int, zoom: int = 256) -> Path:
+    """A real shallow image | its reconstruction | the deep image of the same sky (on the shallow image's
+    grid) | the control (the deep image with white noise at the shallow image's level) | its
+    reconstruction: the region both images cover (block-averaged if large), then two full-resolution
+    crops, those with the most deep-image sources. Every panel of a row has the deep image's display range."""
+    plt = _pyplot()
+    valid = prepared["valid"]
+    ys, xs = np.nonzero(valid)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    keys = ("shallow", "rec", "deep", "sim", "rec_sim")
+    images = [np.where(valid, prepared[k], np.nan)[y0:y1, x0:x1].astype(np.float64) for k in keys]
+    lo, hi = _limits(images[2])
+    best = sorted(samples, key=lambda s: -s.get("n_true", 0))[:2]
+    boxes = [(s["y"] - y0, s["y"] - y0 + zoom, s["x"] - x0, s["x"] - x0 + zoom) for s in best]
+    factor = int(np.ceil(max(images[0].shape) / OVERVIEW_PIXELS))
+    rows = [[_block_mean(a, factor) for a in images]] + [[a[b0:b1, c0:c1] for a in images] for b0, b1, c0, c1 in boxes]
+    gray = plt.get_cmap("gray").with_extremes(bad=NO_DATA_COLOR)
+    fig, axes = plt.subplots(len(rows), len(keys), figsize=(4 * len(keys), 4.7 * len(rows)), squeeze=False)
+    names = ("real shallow image", "its reconstruction", "deep image", "control: deep + white noise", "its reconstruction")
+    for r, row in enumerate(rows):
+        if r == 0:
+            extent = (-0.5, images[0].shape[1] - 0.5, -0.5, images[0].shape[0] - 0.5)
+            label = "region in both" + (f" ({factor}x{factor} block mean)" if factor > 1 else "")
+            rlo, rhi = lo, hi
+        else:
+            b0, b1, c0, c1 = boxes[r - 1]
+            extent = (c0 - 0.5, c1 - 0.5, b0 - 0.5, b1 - 0.5)
+            label = f"crop x {c0}-{c1 - 1}, y {b0}-{b1 - 1} (full resolution)"
+            rlo, rhi = _limits(row[2])
+        for c, (image, name) in enumerate(zip(row, names)):
+            ax = axes[r][c]
+            ax.imshow(image, origin="lower", cmap=gray, vmin=rlo, vmax=rhi, extent=extent, interpolation="nearest")
+            ax.set_title(f"{name}\n{label}", fontsize=9)
+            ax.set_xticks([]); ax.set_yticks([])
+            if r == 0:
+                for b0, b1, c0, c1 in boxes:
+                    ax.add_patch(plt.Rectangle((c0 - 0.5, b0 - 0.5), c1 - c0, b1 - b0, fill=False, ec="tab:orange", lw=1))
+    fig.suptitle(f"{title}\nthe deep image resampled onto the shallow image's pixels; control: the deep image with "
+                 "white noise up to the shallow image's pixel noise (the evaluation's simulation); each row in the "
+                 "deep image's display range (zscale); blue: no data", fontsize=9)
+    return _save(fig, path, dpi)
+
+
 def show_side_by_side(original: np.ndarray, rec: np.ndarray, hole: np.ndarray, title: str) -> None:
     """Original and reconstruction in a window with linked axes (zoom and pan move both)."""
     import matplotlib
